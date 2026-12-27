@@ -76,11 +76,11 @@ const (
 
 // AWS S3 Signature V2 calculation rule is give here:
 // http://docs.aws.amazon.com/AmazonS3/latest/dev/RESTAuthentication.html#RESTAuthenticationStringToSign
-func doesPolicySignatureV2Match(formValues http.Header) (auth.Credentials, APIErrorCode) {
+func (a *authenticator) doesPolicySignatureV2Match(formValues http.Header) (auth.Credentials, APIErrorCode) {
 	accessKey := formValues.Get(xhttp.AmzAccessKeyID)
 
 	r := &http.Request{Header: formValues}
-	cred, _, s3Err := checkKeyValid(r, accessKey)
+	cred, s3Err := a.checkKeyValid(r, accessKey)
 	if s3Err != ErrNone {
 		return cred, s3Err
 	}
@@ -110,7 +110,7 @@ func unescapeQueries(encodedQuery string) (unescapedQueries []string, err error)
 //   - http://docs.aws.amazon.com/AmazonS3/latest/dev/RESTAuthentication.html#RESTAuthenticationQueryStringAuth
 //
 // returns ErrNone if matches. S3 errors otherwise.
-func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
+func (a *authenticator) doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	// r.RequestURI will have raw encoded URI as sent by the client.
 	tokens := strings.SplitN(r.RequestURI, "?", 2)
 	encodedResource := tokens[0]
@@ -156,7 +156,7 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		return ErrInvalidQueryParams
 	}
 
-	cred, _, s3Err := checkKeyValid(r, accessKey)
+	cred, s3Err := a.checkKeyValid(r, accessKey)
 	if s3Err != ErrNone {
 		return s3Err
 	}
@@ -172,7 +172,7 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		return ErrExpiredPresignRequest
 	}
 
-	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
+	encodedResource, err = getResource(encodedResource, r.Host, a.domains)
 	if err != nil {
 		return ErrInvalidRequest
 	}
@@ -187,25 +187,25 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 	return ErrNone
 }
 
-func getReqAccessKeyV2(r *http.Request) (auth.Credentials, bool, APIErrorCode) {
+func (a *authenticator) getReqAccessKeyV2(r *http.Request) (auth.Credentials, APIErrorCode) {
 	if accessKey := r.Form.Get(xhttp.AmzAccessKeyID); accessKey != "" {
-		return checkKeyValid(r, accessKey)
+		return a.checkKeyValid(r, accessKey)
 	}
 
 	// below is V2 Signed Auth header format, splitting on `space` (after the `AWS` string).
 	// Authorization = "AWS" + " " + AWSAccessKeyId + ":" + Signature
 	authFields := strings.Split(r.Header.Get(xhttp.Authorization), " ")
 	if len(authFields) != 2 {
-		return auth.Credentials{}, false, ErrMissingFields
+		return auth.Credentials{}, ErrMissingFields
 	}
 
 	// Then will be splitting on ":", this will separate `AWSAccessKeyId` and `Signature` string.
 	keySignFields := strings.Split(strings.TrimSpace(authFields[1]), ":")
 	if len(keySignFields) != 2 {
-		return auth.Credentials{}, false, ErrMissingFields
+		return auth.Credentials{}, ErrMissingFields
 	}
 
-	return checkKeyValid(r, keySignFields[0])
+	return a.checkKeyValid(r, keySignFields[0])
 }
 
 // Authorization = "AWS" + " " + AWSAccessKeyId + ":" + Signature;
@@ -228,7 +228,7 @@ func getReqAccessKeyV2(r *http.Request) (auth.Credentials, bool, APIErrorCode) {
 //     - http://docs.aws.amazon.com/AmazonS3/latest/dev/auth-request-sig-v2.html
 // returns true if matches, false otherwise. if error is not nil then it is always false
 
-func validateV2AuthHeader(r *http.Request) (auth.Credentials, APIErrorCode) {
+func (a *authenticator) validateV2AuthHeader(r *http.Request) (auth.Credentials, APIErrorCode) {
 	var cred auth.Credentials
 	v2Auth := r.Header.Get(xhttp.Authorization)
 	if v2Auth == "" {
@@ -240,7 +240,7 @@ func validateV2AuthHeader(r *http.Request) (auth.Credentials, APIErrorCode) {
 		return cred, ErrSignatureVersionNotSupported
 	}
 
-	cred, _, apiErr := getReqAccessKeyV2(r)
+	cred, apiErr := a.getReqAccessKeyV2(r)
 	if apiErr != ErrNone {
 		return cred, apiErr
 	}
@@ -248,9 +248,9 @@ func validateV2AuthHeader(r *http.Request) (auth.Credentials, APIErrorCode) {
 	return cred, ErrNone
 }
 
-func doesSignV2Match(r *http.Request) APIErrorCode {
+func (a *authenticator) doesSignV2Match(r *http.Request) APIErrorCode {
 	v2Auth := r.Header.Get(xhttp.Authorization)
-	cred, apiError := validateV2AuthHeader(r)
+	cred, apiError := a.validateV2AuthHeader(r)
 	if apiError != ErrNone {
 		return apiError
 	}
@@ -268,7 +268,7 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 		return ErrInvalidQueryParams
 	}
 
-	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
+	encodedResource, err = getResource(encodedResource, r.Host, a.domains)
 	if err != nil {
 		return ErrInvalidRequest
 	}

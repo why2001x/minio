@@ -18,103 +18,29 @@
 package cmd
 
 import (
-	"context"
 	"net/http"
-	"os"
 	"testing"
-	"time"
 
-	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/auth"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestCheckValid(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	objLayer, fsDir, err := prepareFS(ctx)
+	req, err := http.NewRequest(http.MethodGet, "http://example.com", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(fsDir)
-	if err = newTestConfig(globalMinioDefaultRegion, objLayer); err != nil {
-		t.Fatalf("unable initialize config file, %s", err)
+	if _, code := testAuth.checkKeyValid(req, testAuth.cred.AccessKey); code != ErrNone {
+		t.Fatal(code)
 	}
-
-	initAllSubsystems(ctx)
-	initConfigSubsystem(ctx, objLayer)
-
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
-
-	req, err := newTestRequest(http.MethodGet, "http://example.com:9000/bucket/object", 0, nil)
-	if err != nil {
-		t.Fatal(err)
+	if _, code := testAuth.checkKeyValid(req, "unknown"); code != ErrInvalidAccessKeyID {
+		t.Fatal(code)
 	}
-
-	if err = signRequestV4(req, globalActiveCred.AccessKey, globalActiveCred.SecretKey); err != nil {
-		t.Fatal(err)
-	}
-
-	_, owner, s3Err := checkKeyValid(req, globalActiveCred.AccessKey)
-	if s3Err != ErrNone {
-		t.Fatalf("Unexpected failure with %v", errorCodes.ToAPIErr(s3Err))
-	}
-
-	if !owner {
-		t.Fatalf("Expected owner to be 'true', found %t", owner)
-	}
-
-	_, _, s3Err = checkKeyValid(req, "does-not-exist")
-	if s3Err != ErrInvalidAccessKeyID {
-		t.Fatalf("Expected error 'ErrInvalidAccessKeyID', found %v", s3Err)
-	}
-
-	ucreds, err := auth.CreateCredentials("myuser1", "mypassword1")
-	if err != nil {
-		t.Fatalf("unable create credential, %s", err)
-	}
-
-	_, err = globalIAMSys.CreateUser(ctx, ucreds.AccessKey, madmin.AddOrUpdateUserReq{
-		SecretKey: ucreds.SecretKey,
-		Status:    madmin.AccountEnabled,
-	})
-	if err != nil {
-		t.Fatalf("unable create credential, %s", err)
-	}
-
-	_, owner, s3Err = checkKeyValid(req, ucreds.AccessKey)
-	if s3Err != ErrNone {
-		t.Fatalf("Unexpected failure with %v", errorCodes.ToAPIErr(s3Err))
-	}
-
-	if owner {
-		t.Fatalf("Expected owner to be 'false', found %t", owner)
-	}
-
-	_, err = globalIAMSys.PolicyDBSet(ctx, ucreds.AccessKey, "consoleAdmin", regUser, false)
-	if err != nil {
-		t.Fatalf("unable to attach policy to credential, %s", err)
-	}
-
-	time.Sleep(4 * time.Second)
-
-	policies, err := globalIAMSys.PolicyDBGet(ucreds.AccessKey)
-	if err != nil {
-		t.Fatalf("unable to get policy to credential, %s", err)
-	}
-
-	if len(policies) == 0 {
-		t.Fatal("no policies found")
-	}
-
-	if policies[0] != "consoleAdmin" {
-		t.Fatalf("expected 'consoleAdmin', %s", policies[0])
+	req.Header.Set("X-Amz-Security-Token", "temporary")
+	if _, code := testAuth.checkKeyValid(req, testAuth.cred.AccessKey); code != ErrInvalidToken {
+		t.Fatal(code)
 	}
 }
 
-// TestSkipContentSha256Cksum - Test validate the logic which decides whether
-// to skip checksum validation based on the request header.
 func TestSkipContentSha256Cksum(t *testing.T) {
 	testCases := []struct {
 		inputHeaderKey   string

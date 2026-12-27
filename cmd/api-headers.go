@@ -19,8 +19,6 @@ package cmd
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"mime"
@@ -41,23 +39,11 @@ func mustGetRequestID(t time.Time) string {
 	return fmt.Sprintf("%X", t.UnixNano())
 }
 
-// setEventStreamHeaders to allow proxies to avoid buffering proxy responses
-func setEventStreamHeaders(w http.ResponseWriter) {
-	w.Header().Set(xhttp.ContentType, "text/event-stream")
-	w.Header().Set(xhttp.CacheControl, "no-cache") // nginx to turn off buffering
-	w.Header().Set("X-Accel-Buffering", "no")      // nginx to turn off buffering
-}
-
 // Write http common headers
 func setCommonHeaders(w http.ResponseWriter) {
 	// Set the "Server" http header.
-	w.Header().Set(xhttp.ServerInfo, MinioStoreName)
+	w.Header().Set(xhttp.ServerInfo, "MinIO")
 
-	// Set `x-amz-bucket-region` only if region is set on the server
-	// by default minio uses an empty region.
-	if region := globalSite.Region(); region != "" {
-		w.Header().Set(xhttp.AmzBucketRegion, region)
-	}
 	w.Header().Set(xhttp.AcceptRanges, "bytes")
 
 	// Remove sensitive information
@@ -69,7 +55,6 @@ func encodeResponse(response any) []byte {
 	var buf bytes.Buffer
 	buf.WriteString(xml.Header)
 	if err := xml.NewEncoder(&buf).Encode(response); err != nil {
-		bugLogIf(GlobalContext, err)
 		return nil
 	}
 	return buf.Bytes()
@@ -87,29 +72,20 @@ func encodeResponseList(response any) []byte {
 	var buf bytes.Buffer
 	buf.WriteString(xxml.Header)
 	if err := xxml.NewEncoder(&buf).Encode(response); err != nil {
-		bugLogIf(GlobalContext, err)
 		return nil
 	}
 	return buf.Bytes()
 }
 
-// Encodes the response headers into JSON format.
-func encodeResponseJSON(response any) []byte {
-	var bytesBuffer bytes.Buffer
-	e := json.NewEncoder(&bytesBuffer)
-	e.Encode(response)
-	return bytesBuffer.Bytes()
-}
-
 // Write parts count
 func setPartsCountHeaders(w http.ResponseWriter, objInfo ObjectInfo) {
 	if strings.Contains(objInfo.ETag, "-") && len(objInfo.Parts) > 0 {
-		w.Header()[xhttp.AmzMpPartsCount] = []string{strconv.Itoa(len(objInfo.Parts))}
+		w.Header().Set(xhttp.AmzMpPartsCount, strconv.Itoa(len(objInfo.Parts)))
 	}
 }
 
 // Write object header
-func setObjectHeaders(ctx context.Context, w http.ResponseWriter, objInfo ObjectInfo, rs *HTTPRangeSpec, opts ObjectOptions) (err error) {
+func setObjectHeaders(w http.ResponseWriter, objInfo ObjectInfo, rs *HTTPRangeSpec) (err error) {
 	// set common headers
 	setCommonHeaders(w)
 
@@ -138,11 +114,8 @@ func setObjectHeaders(ctx context.Context, w http.ResponseWriter, objInfo Object
 	if len(objInfo.UserTags) > 0 {
 		tags, _ := tags.ParseObjectTags(objInfo.UserTags)
 		if tags != nil && tags.Count() > 0 {
-			w.Header()[xhttp.AmzTagCount] = []string{strconv.Itoa(tags.Count())}
-			if opts.Tagging {
-				// This is MinIO only extension to return back tags along with the count.
-				w.Header()[xhttp.AmzObjectTagging] = []string{objInfo.UserTags}
-			}
+			w.Header().Set(xhttp.AmzTagCount, strconv.Itoa(tags.Count()))
+
 		}
 	}
 
@@ -195,7 +168,7 @@ func setObjectHeaders(ctx context.Context, w http.ResponseWriter, objInfo Object
 					v = mime.QEncoding.Encode("UTF-8", v)
 				}
 			}
-			w.Header()[strings.ToLower(k)] = []string{v}
+			w.Header().Set(k, v)
 			isSet = true
 			break
 		}
@@ -206,15 +179,7 @@ func setObjectHeaders(ctx context.Context, w http.ResponseWriter, objInfo Object
 	}
 
 	var start, rangeLen int64
-	totalObjectSize, err := objInfo.GetActualSize()
-	if err != nil {
-		return err
-	}
-
-	if rs == nil && opts.PartNumber > 0 {
-		rs = partNumberToRangeSpec(objInfo, opts.PartNumber)
-	}
-
+	totalObjectSize := objInfo.Size
 	// For providing ranged content
 	start, rangeLen, err = rs.GetOffsetLength(totalObjectSize)
 	if err != nil {
@@ -230,29 +195,16 @@ func setObjectHeaders(ctx context.Context, w http.ResponseWriter, objInfo Object
 
 	// Set the relevant version ID as part of the response header.
 	if objInfo.VersionID != "" && objInfo.VersionID != nullVersionID {
-		w.Header()[xhttp.AmzVersionID] = []string{objInfo.VersionID}
+		w.Header().Set(xhttp.AmzVersionID, objInfo.VersionID)
 	}
 
-	if objInfo.ReplicationStatus.String() != "" {
-		w.Header()[xhttp.AmzBucketReplicationStatus] = []string{objInfo.ReplicationStatus.String()}
+	if objInfo.StorageClass != "" && objInfo.StorageClass != globalMinioDefaultStorageClass {
+		w.Header().Set(xhttp.AmzStorageClass, objInfo.StorageClass)
 	}
-
-	if objInfo.IsRemote() {
-		// Check if object is being restored. For more information on x-amz-restore header see
-		// https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html#API_HeadObject_ResponseSyntax
-		w.Header()[xhttp.AmzStorageClass] = []string{filterStorageClass(ctx, objInfo.TransitionedObject.Tier)}
+	if objInfo.CacheControl != "" {
+		w.Header().Set(xhttp.CacheControl, objInfo.CacheControl)
 	}
-
-	if lc, err := globalLifecycleSys.Get(objInfo.Bucket); err == nil {
-		lc.SetPredictionHeaders(w, objInfo.ToLifecycleOpts())
-	}
-
-	if v, ok := objInfo.UserDefined[ReservedMetadataPrefix+"compression"]; ok {
-		if i := strings.LastIndexByte(v, '/'); i >= 0 {
-			v = v[i+1:]
-		}
-		w.Header()[xhttp.MinIOCompressed] = []string{v}
-	}
+	crypto.RemoveSensitiveHeaders(w.Header())
 
 	return nil
 }

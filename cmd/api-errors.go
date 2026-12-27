@@ -22,33 +22,14 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	"net/url"
-	"os"
 	"strconv"
-	"strings"
-
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
-	"github.com/minio/minio/internal/ioutil"
-	"google.golang.org/api/googleapi"
-
-	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio-go/v7"
-	"github.com/minio/minio-go/v7/pkg/tags"
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/bucket/lifecycle"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/config/dns"
-	"github.com/minio/minio/internal/crypto"
-	"github.com/minio/minio/internal/kms"
-	"github.com/minio/minio/internal/logger"
 
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
-	"github.com/minio/minio/internal/bucket/versioning"
-	levent "github.com/minio/minio/internal/config/lambda/event"
-	"github.com/minio/minio/internal/event"
+	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/hash"
-	"github.com/minio/pkg/v3/policy"
+	"github.com/minio/minio/internal/ioutil"
 )
 
 // APIError structure
@@ -78,11 +59,22 @@ type APIErrorResponse struct {
 // APIErrorCode type of error status.
 type APIErrorCode int
 
-//go:generate stringer -type=APIErrorCode -trimprefix=Err $GOFILE
+// APIErrorCode values can also be returned as errors from ObjectLayer.
+func (code APIErrorCode) Error() string {
+	if code == ErrNone {
+		return ""
+	}
+	return errorCodes.ToAPIErr(code).Code
+}
 
-// Error codes, non exhaustive list - http://docs.aws.amazon.com/AmazonS3/latest/API/ErrorResponses.html
 const (
 	ErrNone APIErrorCode = iota
+	ErrInvalidAttributeName
+	ErrInvalidChecksum
+	ErrPostPolicyConditionInvalidFormat
+	ErrUnsupportedRangeHeader
+	ErrIncorrectContinuationToken
+	ErrEmptyRequestBody
 	ErrAccessDenied
 	ErrBadDigest
 	ErrEntityTooSmall
@@ -125,26 +117,6 @@ const (
 	ErrNoSuchCORSConfiguration
 	ErrNoSuchWebsiteConfiguration
 	ErrReplicationConfigurationNotFoundError
-	ErrRemoteDestinationNotFoundError
-	ErrReplicationDestinationMissingLock
-	ErrRemoteTargetNotFoundError
-	ErrReplicationRemoteConnectionError
-	ErrReplicationBandwidthLimitError
-	ErrBucketRemoteIdenticalToSource
-	ErrBucketRemoteAlreadyExists
-	ErrBucketRemoteLabelInUse
-	ErrBucketRemoteArnTypeInvalid
-	ErrBucketRemoteArnInvalid
-	ErrBucketRemoteRemoveDisallowed
-	ErrRemoteTargetNotVersionedError
-	ErrReplicationSourceNotVersionedError
-	ErrReplicationNeedsVersioningError
-	ErrReplicationBucketNeedsVersioningError
-	ErrReplicationDenyEditError
-	ErrRemoteTargetDenyAddError
-	ErrReplicationNoExistingObjects
-	ErrReplicationValidationError
-	ErrReplicationPermissionCheckError
 	ErrObjectRestoreAlreadyInProgress
 	ErrNoSuchKey
 	ErrNoSuchUpload
@@ -170,7 +142,6 @@ const (
 	ErrCredMalformed
 	ErrInvalidRegion
 	ErrInvalidServiceS3
-	ErrInvalidServiceSTS
 	ErrInvalidRequestVersion
 	ErrMissingSignTag
 	ErrMissingSignHeadersTag
@@ -193,9 +164,6 @@ const (
 	ErrUnsupportedMetadata
 	ErrUnsupportedHostHeader
 	ErrMaximumExpires
-	ErrSlowDownRead
-	ErrSlowDownWrite
-	ErrMaxVersionsExceeded
 	ErrInvalidPrefixMarker
 	ErrBadRequest
 	ErrKeyTooLongError
@@ -210,26 +178,14 @@ const (
 	ErrBucketTaggingNotFound
 	ErrObjectLockInvalidHeaders
 	ErrInvalidTagDirective
-	ErrPolicyAlreadyAttached
-	ErrPolicyNotAttached
 	ErrExcessData
-	ErrPolicyInvalidName
-	ErrNoTokenRevokeType
-	ErrAdminOpenIDNotEnabled
-	ErrAdminNoSuchAccessKey
-	// Add new error codes here.
-
-	// SSE-S3/SSE-KMS related API errors
 	ErrInvalidEncryptionMethod
 	ErrInvalidEncryptionKeyID
-
-	// Server-Side-Encryption (with Customer provided key) related API errors.
 	ErrInsecureSSECustomerRequest
 	ErrSSEMultipartEncrypted
 	ErrSSEEncryptedObject
 	ErrInvalidEncryptionParameters
 	ErrInvalidEncryptionParametersSSEC
-
 	ErrInvalidSSECustomerAlgorithm
 	ErrInvalidSSECustomerKey
 	ErrMissingSSECustomerKey
@@ -237,14 +193,7 @@ const (
 	ErrSSECustomerKeyMD5Mismatch
 	ErrInvalidSSECustomerParameters
 	ErrIncompatibleEncryptionMethod
-	ErrKMSNotConfigured
-	ErrKMSKeyNotFoundException
-	ErrKMSDefaultKeyAlreadyConfigured
-
-	ErrNoAccessKey
 	ErrInvalidToken
-
-	// Bucket notification related errors.
 	ErrEventNotification
 	ErrARNNotification
 	ErrRegionNotification
@@ -255,230 +204,30 @@ const (
 	ErrFilterValueInvalid
 	ErrOverlappingConfigs
 	ErrUnsupportedNotification
-
-	// S3 extended errors.
 	ErrContentSHA256Mismatch
 	ErrContentChecksumMismatch
-
-	// Add new extended error codes here.
-
-	// MinIO extended errors.
-	ErrStorageFull
 	ErrRequestBodyParse
-	ErrObjectExistsAsDirectory
 	ErrInvalidObjectName
-	ErrInvalidObjectNamePrefixSlash
 	ErrInvalidResourceName
 	ErrInvalidLifecycleQueryParameter
-	ErrServerNotInitialized
-	ErrBucketMetadataNotInitialized
 	ErrRequestTimedout
 	ErrClientDisconnected
 	ErrTooManyRequests
 	ErrInvalidRequest
-	ErrTransitionStorageClassNotFoundError
-	// MinIO storage class error codes
 	ErrInvalidStorageClass
-	ErrBackendDown
-	// Add new extended error codes here.
-	// Please open a https://github.com/minio/minio/issues before adding
-	// new error codes here.
-
 	ErrMalformedJSON
-	ErrAdminNoSuchUser
-	ErrAdminNoSuchUserLDAPWarn
-	ErrAdminLDAPExpectedLoginName
-	ErrAdminNoSuchGroup
-	ErrAdminGroupNotEmpty
-	ErrAdminGroupDisabled
-	ErrAdminInvalidGroupName
-	ErrAdminNoSuchJob
-	ErrAdminNoSuchPolicy
-	ErrAdminPolicyChangeAlreadyApplied
-	ErrAdminInvalidArgument
-	ErrAdminInvalidAccessKey
-	ErrAdminInvalidSecretKey
-	ErrAdminConfigNoQuorum
-	ErrAdminConfigTooLarge
-	ErrAdminConfigBadJSON
-	ErrAdminNoSuchConfigTarget
-	ErrAdminConfigEnvOverridden
-	ErrAdminConfigDuplicateKeys
-	ErrAdminConfigInvalidIDPType
-	ErrAdminConfigLDAPNonDefaultConfigName
-	ErrAdminConfigLDAPValidation
-	ErrAdminConfigIDPCfgNameAlreadyExists
-	ErrAdminConfigIDPCfgNameDoesNotExist
-	ErrInsecureClientRequest
-	ErrObjectTampered
-	ErrAdminLDAPNotEnabled
-
-	// Site-Replication errors
-	ErrSiteReplicationInvalidRequest
-	ErrSiteReplicationPeerResp
-	ErrSiteReplicationBackendIssue
-	ErrSiteReplicationServiceAccountError
-	ErrSiteReplicationBucketConfigError
-	ErrSiteReplicationBucketMetaError
-	ErrSiteReplicationIAMError
-	ErrSiteReplicationConfigMissing
-	ErrSiteReplicationIAMConfigMismatch
-
-	// Pool rebalance errors
-	ErrAdminRebalanceAlreadyStarted
-	ErrAdminRebalanceNotStarted
-
-	// Bucket Quota error codes
-	ErrAdminBucketQuotaExceeded
-	ErrAdminNoSuchQuotaConfiguration
-
-	ErrHealNotImplemented
-	ErrHealNoSuchProcess
-	ErrHealInvalidClientToken
-	ErrHealMissingBucket
-	ErrHealAlreadyRunning
-	ErrHealOverlappingPaths
-	ErrIncorrectContinuationToken
-
-	// S3 Select Errors
-	ErrEmptyRequestBody
-	ErrUnsupportedFunction
-	ErrInvalidExpressionType
-	ErrBusy
-	ErrUnauthorizedAccess
-	ErrExpressionTooLong
-	ErrIllegalSQLFunctionArgument
-	ErrInvalidKeyPath
-	ErrInvalidCompressionFormat
-	ErrInvalidFileHeaderInfo
-	ErrInvalidJSONType
-	ErrInvalidQuoteFields
-	ErrInvalidRequestParameter
-	ErrInvalidDataType
-	ErrInvalidTextEncoding
-	ErrInvalidDataSource
-	ErrInvalidTableAlias
-	ErrMissingRequiredParameter
-	ErrObjectSerializationConflict
-	ErrUnsupportedSQLOperation
-	ErrUnsupportedSQLStructure
-	ErrUnsupportedSyntax
-	ErrUnsupportedRangeHeader
-	ErrLexerInvalidChar
-	ErrLexerInvalidOperator
-	ErrLexerInvalidLiteral
-	ErrLexerInvalidIONLiteral
-	ErrParseExpectedDatePart
-	ErrParseExpectedKeyword
-	ErrParseExpectedTokenType
-	ErrParseExpected2TokenTypes
-	ErrParseExpectedNumber
-	ErrParseExpectedRightParenBuiltinFunctionCall
-	ErrParseExpectedTypeName
-	ErrParseExpectedWhenClause
-	ErrParseUnsupportedToken
-	ErrParseUnsupportedLiteralsGroupBy
-	ErrParseExpectedMember
-	ErrParseUnsupportedSelect
-	ErrParseUnsupportedCase
-	ErrParseUnsupportedCaseClause
-	ErrParseUnsupportedAlias
-	ErrParseUnsupportedSyntax
-	ErrParseUnknownOperator
-	ErrParseMissingIdentAfterAt
-	ErrParseUnexpectedOperator
-	ErrParseUnexpectedTerm
-	ErrParseUnexpectedToken
-	ErrParseUnexpectedKeyword
-	ErrParseExpectedExpression
-	ErrParseExpectedLeftParenAfterCast
-	ErrParseExpectedLeftParenValueConstructor
-	ErrParseExpectedLeftParenBuiltinFunctionCall
-	ErrParseExpectedArgumentDelimiter
-	ErrParseCastArity
-	ErrParseInvalidTypeParam
-	ErrParseEmptySelect
-	ErrParseSelectMissingFrom
-	ErrParseExpectedIdentForGroupName
-	ErrParseExpectedIdentForAlias
-	ErrParseUnsupportedCallWithStar
-	ErrParseNonUnaryAggregateFunctionCall
-	ErrParseMalformedJoin
-	ErrParseExpectedIdentForAt
-	ErrParseAsteriskIsNotAloneInSelectList
-	ErrParseCannotMixSqbAndWildcardInSelectList
-	ErrParseInvalidContextForWildcardInSelectList
-	ErrIncorrectSQLFunctionArgumentType
-	ErrValueParseFailure
-	ErrEvaluatorInvalidArguments
-	ErrIntegerOverflow
-	ErrLikeInvalidInputs
-	ErrCastFailed
-	ErrInvalidCast
-	ErrEvaluatorInvalidTimestampFormatPattern
-	ErrEvaluatorInvalidTimestampFormatPatternSymbolForParsing
-	ErrEvaluatorTimestampFormatPatternDuplicateFields
-	ErrEvaluatorTimestampFormatPatternHourClockAmPmMismatch
-	ErrEvaluatorUnterminatedTimestampFormatPatternToken
-	ErrEvaluatorInvalidTimestampFormatPatternToken
-	ErrEvaluatorInvalidTimestampFormatPatternSymbol
-	ErrEvaluatorBindingDoesNotExist
-	ErrMissingHeaders
-	ErrInvalidColumnIndex
-
-	ErrAdminConfigNotificationTargetsFailed
-	ErrAdminProfilerNotEnabled
-	ErrInvalidDecompressedSize
-	ErrAddUserInvalidArgument
-	ErrAddUserValidUTF
-	ErrAdminResourceInvalidArgument
-	ErrAdminAccountNotEligible
-	ErrAccountNotEligible
-	ErrAdminServiceAccountNotFound
-	ErrPostPolicyConditionInvalidFormat
-
-	ErrInvalidChecksum
-
-	// Lambda functions
-	ErrLambdaARNInvalid
-	ErrLambdaARNNotFound
-
-	// New Codes for GetObjectAttributes and GetObjectVersionAttributes
-	ErrInvalidAttributeName
-
-	ErrAdminNoAccessKey
-	ErrAdminNoSecretKey
-
-	ErrIAMNotInitialized
-
-	apiErrCodeEnd // This is used only for the testing code
+	apiErrCodeEnd
 )
 
 type errorCodeMap map[APIErrorCode]APIError
 
-func (e errorCodeMap) ToAPIErrWithErr(errCode APIErrorCode, err error) APIError {
-	apiErr, ok := e[errCode]
-	if !ok {
-		apiErr = e[ErrInternalError]
+func (e errorCodeMap) ToAPIErr(code APIErrorCode) APIError {
+	if entry, ok := e[code]; ok {
+		return entry
 	}
-	if err != nil {
-		apiErr.Description = fmt.Sprintf("%s (%s)", apiErr.Description, err)
-	}
-	if region := globalSite.Region(); region != "" {
-		if errCode == ErrAuthorizationHeaderMalformed {
-			apiErr.Description = fmt.Sprintf("The authorization header is malformed; the region is wrong; expecting '%s'.", region)
-			return apiErr
-		}
-	}
-	return apiErr
+	return e[ErrInternalError]
 }
 
-func (e errorCodeMap) ToAPIErr(errCode APIErrorCode) APIError {
-	return e.ToAPIErrWithErr(errCode, nil)
-}
-
-// error code to APIError structure, these fields carry respective
-// descriptions for all the error responses.
 var errorCodes = errorCodeMap{
 	ErrInvalidCopyDest: {
 		Code:           "InvalidRequest",
@@ -563,16 +312,6 @@ var errorCodes = errorCodeMap{
 	ErrExcessData: {
 		Code:           "ExcessData",
 		Description:    "More data provided than indicated content length",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrPolicyInvalidName: {
-		Code:           "PolicyInvalidName",
-		Description:    "Policy name may not contain comma",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminOpenIDNotEnabled: {
-		Code:           "OpenIDNotEnabled",
-		Description:    "No enabled OpenID Connect identity providers",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrPolicyTooLarge: {
@@ -702,7 +441,7 @@ var errorCodes = errorCodeMap{
 	},
 	ErrNotImplemented: {
 		Code:           "NotImplemented",
-		Description:    "A header you provided implies functionality that is not implemented",
+		Description:    "This operation is not implemented.",
 		HTTPStatusCode: http.StatusNotImplemented,
 	},
 	ErrPreconditionFailed: {
@@ -825,11 +564,6 @@ var errorCodes = errorCodeMap{
 		Description:    "Error parsing the Credential/X-Amz-Credential parameter; incorrect service. This endpoint belongs to \"s3\".",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-	ErrInvalidServiceSTS: {
-		Code:           "AuthorizationParametersError",
-		Description:    "Error parsing the Credential parameter; incorrect service. This endpoint belongs to \"sts\".",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
 	ErrInvalidRequestVersion: {
 		Code:           "AuthorizationQueryParametersError",
 		Description:    "Error parsing the X-Amz-Credential parameter; incorrect terminal. This endpoint uses \"aws4_request\".",
@@ -879,21 +613,6 @@ var errorCodes = errorCodeMap{
 		Code:           "AccessDenied",
 		Description:    "Request is not valid yet",
 		HTTPStatusCode: http.StatusForbidden,
-	},
-	ErrSlowDownRead: {
-		Code:           "SlowDownRead",
-		Description:    "Resource requested is unreadable, please reduce your request rate",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrSlowDownWrite: {
-		Code:           "SlowDownWrite",
-		Description:    "Resource requested is unwritable, please reduce your request rate",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrMaxVersionsExceeded: {
-		Code:           "MaxVersionsExceeded",
-		Description:    "You've exceeded the limit on the number of versions you can create on this object",
-		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrInvalidPrefixMarker: {
 		Code:           "InvalidPrefixMarker",
@@ -965,106 +684,6 @@ var errorCodes = errorCodeMap{
 		Description:    "The replication configuration was not found",
 		HTTPStatusCode: http.StatusNotFound,
 	},
-	ErrRemoteDestinationNotFoundError: {
-		Code:           "RemoteDestinationNotFoundError",
-		Description:    "The remote destination bucket does not exist",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrReplicationDestinationMissingLock: {
-		Code:           "ReplicationDestinationMissingLockError",
-		Description:    "The replication destination bucket does not have object locking enabled",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrRemoteTargetNotFoundError: {
-		Code:           "XMinioAdminRemoteTargetNotFoundError",
-		Description:    "The remote target does not exist",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrReplicationRemoteConnectionError: {
-		Code:           "XMinioAdminReplicationRemoteConnectionError",
-		Description:    "Remote service connection error",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrReplicationBandwidthLimitError: {
-		Code:           "XMinioAdminReplicationBandwidthLimitError",
-		Description:    "Bandwidth limit for remote target must be at least 100MBps",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationNoExistingObjects: {
-		Code:           "XMinioReplicationNoExistingObjects",
-		Description:    "No matching ExistingObjects rule enabled",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrRemoteTargetDenyAddError: {
-		Code:           "XMinioAdminRemoteTargetDenyAdd",
-		Description:    "Cannot add remote target endpoint since this server is in a cluster replication setup",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationDenyEditError: {
-		Code:           "XMinioReplicationDenyEdit",
-		Description:    "Cannot alter local replication config since this server is in a cluster replication setup",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBucketRemoteIdenticalToSource: {
-		Code:           "XMinioAdminRemoteIdenticalToSource",
-		Description:    "The remote target cannot be identical to source",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBucketRemoteAlreadyExists: {
-		Code:           "XMinioAdminBucketRemoteAlreadyExists",
-		Description:    "The remote target already exists",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBucketRemoteLabelInUse: {
-		Code:           "XMinioAdminBucketRemoteLabelInUse",
-		Description:    "The remote target with this label already exists",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBucketRemoteRemoveDisallowed: {
-		Code:           "XMinioAdminRemoteRemoveDisallowed",
-		Description:    "This ARN is in use by an existing configuration",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBucketRemoteArnTypeInvalid: {
-		Code:           "XMinioAdminRemoteARNTypeInvalid",
-		Description:    "The bucket remote ARN type is not valid",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBucketRemoteArnInvalid: {
-		Code:           "XMinioAdminRemoteArnInvalid",
-		Description:    "The bucket remote ARN does not have correct format",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrRemoteTargetNotVersionedError: {
-		Code:           "RemoteTargetNotVersionedError",
-		Description:    "The remote target does not have versioning enabled",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationSourceNotVersionedError: {
-		Code:           "ReplicationSourceNotVersionedError",
-		Description:    "The replication source does not have versioning enabled",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationNeedsVersioningError: {
-		Code:           "InvalidRequest",
-		Description:    "Versioning must be 'Enabled' on the bucket to apply a replication configuration",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationBucketNeedsVersioningError: {
-		Code:           "InvalidRequest",
-		Description:    "Versioning must be 'Enabled' on the bucket to add a replication target",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationValidationError: {
-		Code:           "InvalidRequest",
-		Description:    "Replication validation failed on target",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrReplicationPermissionCheckError: {
-		Code:           "ReplicationPermissionCheck",
-		Description:    "X-Minio-Source-Replication-Check cannot be specified in request. Request cannot be completed",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
 	ErrNoSuchObjectLockConfiguration: {
 		Code:           "NoSuchObjectLockConfiguration",
 		Description:    "The specified object does not have a ObjectLock configuration",
@@ -1100,13 +719,6 @@ var errorCodes = errorCodeMap{
 		Description:    "Object restore is already in progress",
 		HTTPStatusCode: http.StatusConflict,
 	},
-	ErrTransitionStorageClassNotFoundError: {
-		Code:           "TransitionStorageClassNotFoundError",
-		Description:    "The transition storage class was not found",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-
-	// Bucket notification related errors.
 	ErrEventNotification: {
 		Code:           "InvalidArgument",
 		Description:    "A specified event is not supported for notifications.",
@@ -1247,43 +859,11 @@ var errorCodes = errorCodeMap{
 		Description:    "The provided encryption parameters did not match the ones used originally.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-	ErrKMSNotConfigured: {
-		Code:           "NotImplemented",
-		Description:    "Server side encryption specified but KMS is not configured",
-		HTTPStatusCode: http.StatusNotImplemented,
-	},
-	ErrKMSKeyNotFoundException: {
-		Code:           "KMS.NotFoundException",
-		Description:    "Invalid keyId",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrKMSDefaultKeyAlreadyConfigured: {
-		Code:           "KMS.DefaultKeyAlreadyConfiguredException",
-		Description:    "A default encryption already exists and cannot be changed on KMS",
-		HTTPStatusCode: http.StatusConflict,
-	},
-	ErrNoAccessKey: {
-		Code:           "AccessDenied",
-		Description:    "No AWSAccessKey was presented",
-		HTTPStatusCode: http.StatusForbidden,
-	},
 	ErrInvalidToken: {
 		Code:           "InvalidTokenId",
 		Description:    "The security token included in the request is invalid",
 		HTTPStatusCode: http.StatusForbidden,
 	},
-	ErrNoTokenRevokeType: {
-		Code:           "InvalidArgument",
-		Description:    "No token revoke type specified and one could not be inferred from the request",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminNoSuchAccessKey: {
-		Code:           "XMinioAdminNoSuchAccessKey",
-		Description:    "The specified access key does not exist.",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-
-	// S3 extensions.
 	ErrContentSHA256Mismatch: {
 		Code:           "XAmzContentSHA256Mismatch",
 		Description:    "The provided 'x-amz-content-sha256' header does not match what was computed.",
@@ -1294,21 +874,9 @@ var errorCodes = errorCodeMap{
 		Description:    "The provided 'x-amz-checksum' header does not match what was computed.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-
-	// MinIO extensions.
-	ErrStorageFull: {
-		Code:           "XMinioStorageFull",
-		Description:    "Storage backend has reached its minimum free drive threshold. Please delete a few objects to proceed.",
-		HTTPStatusCode: http.StatusInsufficientStorage,
-	},
 	ErrRequestBodyParse: {
 		Code:           "XMinioRequestBodyParse",
 		Description:    "The request body failed to parse.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrObjectExistsAsDirectory: {
-		Code:           "XMinioObjectExistsAsDirectory",
-		Description:    "Object name already exists as a directory.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrInvalidObjectName: {
@@ -1316,30 +884,10 @@ var errorCodes = errorCodeMap{
 		Description:    "Object name contains unsupported characters.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-	ErrInvalidObjectNamePrefixSlash: {
-		Code:           "XMinioInvalidObjectName",
-		Description:    "Object name contains a leading slash.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
 	ErrInvalidResourceName: {
 		Code:           "XMinioInvalidResourceName",
 		Description:    "Resource name contains bad components such as \"..\" or \".\".",
 		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrServerNotInitialized: {
-		Code:           "XMinioServerNotInitialized",
-		Description:    "Server not initialized yet, please try again.",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrIAMNotInitialized: {
-		Code:           "XMinioIAMNotInitialized",
-		Description:    "IAM sub-system not initialized yet, please try again.",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrBucketMetadataNotInitialized: {
-		Code:           "XMinioBucketMetadataNotInitialized",
-		Description:    "Bucket metadata not initialized yet, please try again.",
-		HTTPStatusCode: http.StatusServiceUnavailable,
 	},
 	ErrMalformedJSON: {
 		Code:           "XMinioMalformedJSON",
@@ -1349,153 +897,6 @@ var errorCodes = errorCodeMap{
 	ErrInvalidLifecycleQueryParameter: {
 		Code:           "XMinioInvalidLifecycleParameter",
 		Description:    "The boolean value provided for withUpdatedAt query parameter was invalid.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminNoSuchUser: {
-		Code:           "XMinioAdminNoSuchUser",
-		Description:    "The specified user does not exist.",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrAdminNoSuchUserLDAPWarn: {
-		Code:           "XMinioAdminNoSuchUser",
-		Description:    "The specified user does not exist. If you meant a user in LDAP, use `mc idp ldap`",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrAdminNoSuchGroup: {
-		Code:           "XMinioAdminNoSuchGroup",
-		Description:    "The specified group does not exist.",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrAdminNoSuchJob: {
-		Code:           "XMinioAdminNoSuchJob",
-		Description:    "The specified job does not exist.",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrAdminGroupNotEmpty: {
-		Code:           "XMinioAdminGroupNotEmpty",
-		Description:    "The specified group is not empty - cannot remove it.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminGroupDisabled: {
-		Code:           "XMinioAdminGroupDisabled",
-		Description:    "The specified group is disabled.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminNoSuchPolicy: {
-		Code:           "XMinioAdminNoSuchPolicy",
-		Description:    "The canned policy does not exist.",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrAdminPolicyChangeAlreadyApplied: {
-		Code:           "XMinioAdminPolicyChangeAlreadyApplied",
-		Description:    "The specified policy change is already in effect.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-
-	ErrAdminInvalidArgument: {
-		Code:           "XMinioAdminInvalidArgument",
-		Description:    "Invalid arguments specified.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminInvalidAccessKey: {
-		Code:           "XMinioAdminInvalidAccessKey",
-		Description:    "The access key is invalid.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminInvalidSecretKey: {
-		Code:           "XMinioAdminInvalidSecretKey",
-		Description:    "The secret key is invalid.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminNoAccessKey: {
-		Code:           "XMinioAdminNoAccessKey",
-		Description:    "No access key was provided.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminNoSecretKey: {
-		Code:           "XMinioAdminNoSecretKey",
-		Description:    "No secret key was provided.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigNoQuorum: {
-		Code:           "XMinioAdminConfigNoQuorum",
-		Description:    "Configuration update failed because server quorum was not met",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrAdminConfigTooLarge: {
-		Code: "XMinioAdminConfigTooLarge",
-		Description: fmt.Sprintf("Configuration data provided exceeds the allowed maximum of %d bytes",
-			maxEConfigJSONSize),
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminNoSuchConfigTarget: {
-		Code:           "XMinioAdminNoSuchConfigTarget",
-		Description:    "No such named configuration target exists",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigBadJSON: {
-		Code:           "XMinioAdminConfigBadJSON",
-		Description:    "JSON configuration provided is of incorrect format",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigEnvOverridden: {
-		Code:           "XMinioAdminConfigEnvOverridden",
-		Description:    "Unable to update config via Admin API due to environment variable override",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigDuplicateKeys: {
-		Code:           "XMinioAdminConfigDuplicateKeys",
-		Description:    "JSON configuration provided has objects with duplicate keys",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigInvalidIDPType: {
-		Code:           "XMinioAdminConfigInvalidIDPType",
-		Description:    fmt.Sprintf("Invalid IDP configuration type - must be one of %v", madmin.ValidIDPConfigTypes),
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigLDAPNonDefaultConfigName: {
-		Code:           "XMinioAdminConfigLDAPNonDefaultConfigName",
-		Description:    "Only a single LDAP configuration is supported - config name must be empty or `_`",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigLDAPValidation: {
-		Code:           "XMinioAdminConfigLDAPValidation",
-		Description:    "LDAP Configuration validation failed",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigIDPCfgNameAlreadyExists: {
-		Code:           "XMinioAdminConfigIDPCfgNameAlreadyExists",
-		Description:    "An IDP configuration with the given name already exists",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigIDPCfgNameDoesNotExist: {
-		Code:           "XMinioAdminConfigIDPCfgNameDoesNotExist",
-		Description:    "No such IDP configuration exists",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminConfigNotificationTargetsFailed: {
-		Code:           "XMinioAdminNotificationTargetsTestFailed",
-		Description:    "Configuration update failed due an unsuccessful attempt to connect to one or more notification servers",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminProfilerNotEnabled: {
-		Code:           "XMinioAdminProfilerNotEnabled",
-		Description:    "Unable to perform the requested operation because profiling is not enabled",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminBucketQuotaExceeded: {
-		Code:           "XMinioAdminBucketQuotaExceeded",
-		Description:    "Bucket quota exceeded",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminNoSuchQuotaConfiguration: {
-		Code:           "XMinioAdminNoSuchQuotaConfiguration",
-		Description:    "The quota configuration does not exist",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrInsecureClientRequest: {
-		Code:           "XMinioInsecureClientRequest",
-		Description:    "Cannot respond to plain-text request from TLS-encrypted server",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrRequestTimedout: {
@@ -1523,114 +924,14 @@ var errorCodes = errorCodeMap{
 		Description:    "Your Host header is malformed.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-	ErrObjectTampered: {
-		Code:           "XMinioObjectTampered",
-		Description:    errObjectTampered.Error(),
-		HTTPStatusCode: http.StatusPartialContent,
-	},
-
-	ErrSiteReplicationInvalidRequest: {
-		Code:           "XMinioSiteReplicationInvalidRequest",
-		Description:    "Invalid site-replication request",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrSiteReplicationPeerResp: {
-		Code:           "XMinioSiteReplicationPeerResp",
-		Description:    "Error received when contacting a peer site",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrSiteReplicationBackendIssue: {
-		Code:           "XMinioSiteReplicationBackendIssue",
-		Description:    "Error when requesting object layer backend",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrSiteReplicationServiceAccountError: {
-		Code:           "XMinioSiteReplicationServiceAccountError",
-		Description:    "Site replication related service account error",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrSiteReplicationBucketConfigError: {
-		Code:           "XMinioSiteReplicationBucketConfigError",
-		Description:    "Error while configuring replication on a bucket",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrSiteReplicationBucketMetaError: {
-		Code:           "XMinioSiteReplicationBucketMetaError",
-		Description:    "Error while replicating bucket metadata",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrSiteReplicationIAMError: {
-		Code:           "XMinioSiteReplicationIAMError",
-		Description:    "Error while replicating an IAM item",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrSiteReplicationConfigMissing: {
-		Code:           "XMinioSiteReplicationConfigMissingError",
-		Description:    "Site not found in site replication configuration",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrSiteReplicationIAMConfigMismatch: {
-		Code:           "XMinioSiteReplicationIAMConfigMismatch",
-		Description:    "IAM configuration mismatch between sites",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminRebalanceAlreadyStarted: {
-		Code:           "XMinioAdminRebalanceAlreadyStarted",
-		Description:    "Pool rebalance is already started",
-		HTTPStatusCode: http.StatusConflict,
-	},
-	ErrAdminRebalanceNotStarted: {
-		Code:           "XMinioAdminRebalanceNotStarted",
-		Description:    "Pool rebalance is not started",
-		HTTPStatusCode: http.StatusNotFound,
-	},
 	ErrMaximumExpires: {
 		Code:           "AuthorizationQueryParametersError",
 		Description:    "X-Amz-Expires must be less than a week (in seconds); that is, the given X-Amz-Expires must be less than 604800 seconds",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-
-	// Generic Invalid-Request error. Should be used for response errors only for unlikely
-	// corner case errors for which introducing new APIErrorCode is not worth it. LogIf()
-	// should be used to log the error at the source of the error for debugging purposes.
 	ErrInvalidRequest: {
 		Code:           "InvalidRequest",
 		Description:    "Invalid Request",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrHealNotImplemented: {
-		Code:           "XMinioHealNotImplemented",
-		Description:    "This server does not implement heal functionality.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrHealNoSuchProcess: {
-		Code:           "XMinioHealNoSuchProcess",
-		Description:    "No such heal process is running on the server",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrHealInvalidClientToken: {
-		Code:           "XMinioHealInvalidClientToken",
-		Description:    "Client token mismatch",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrHealMissingBucket: {
-		Code:           "XMinioHealMissingBucket",
-		Description:    "A heal start request with a non-empty object-prefix parameter requires a bucket to be specified.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrHealAlreadyRunning: {
-		Code:           "XMinioHealAlreadyRunning",
-		Description:    "",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrHealOverlappingPaths: {
-		Code:           "XMinioHealOverlappingPaths",
-		Description:    "",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBackendDown: {
-		Code:           "XMinioBackendDown",
-		Description:    "Remote backend is unreachable",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrIncorrectContinuationToken: {
@@ -1638,456 +939,15 @@ var errorCodes = errorCodeMap{
 		Description:    "The continuation token provided is incorrect",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-	// S3 Select API Errors
 	ErrEmptyRequestBody: {
 		Code:           "EmptyRequestBody",
 		Description:    "Request body cannot be empty.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrUnsupportedFunction: {
-		Code:           "UnsupportedFunction",
-		Description:    "Encountered an unsupported SQL function.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidDataSource: {
-		Code:           "InvalidDataSource",
-		Description:    "Invalid data source type. Only CSV and JSON are supported at this time.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidExpressionType: {
-		Code:           "InvalidExpressionType",
-		Description:    "The ExpressionType is invalid. Only SQL expressions are supported at this time.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrBusy: {
-		Code:           "ServerBusy",
-		Description:    "The service is unavailable. Please retry.",
-		HTTPStatusCode: http.StatusServiceUnavailable,
-	},
-	ErrUnauthorizedAccess: {
-		Code:           "UnauthorizedAccess",
-		Description:    "You are not authorized to perform this operation",
-		HTTPStatusCode: http.StatusUnauthorized,
-	},
-	ErrExpressionTooLong: {
-		Code:           "ExpressionTooLong",
-		Description:    "The SQL expression is too long: The maximum byte-length for the SQL expression is 256 KB.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrIllegalSQLFunctionArgument: {
-		Code:           "IllegalSqlFunctionArgument",
-		Description:    "Illegal argument was used in the SQL function.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidKeyPath: {
-		Code:           "InvalidKeyPath",
-		Description:    "Key path in the SQL expression is invalid.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidCompressionFormat: {
-		Code:           "InvalidCompressionFormat",
-		Description:    "The file is not in a supported compression format. Only GZIP is supported at this time.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidFileHeaderInfo: {
-		Code:           "InvalidFileHeaderInfo",
-		Description:    "The FileHeaderInfo is invalid. Only NONE, USE, and IGNORE are supported.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidJSONType: {
-		Code:           "InvalidJsonType",
-		Description:    "The JsonType is invalid. Only DOCUMENT and LINES are supported at this time.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidQuoteFields: {
-		Code:           "InvalidQuoteFields",
-		Description:    "The QuoteFields is invalid. Only ALWAYS and ASNEEDED are supported.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidRequestParameter: {
-		Code:           "InvalidRequestParameter",
-		Description:    "The value of a parameter in SelectRequest element is invalid. Check the service API documentation and try again.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidDataType: {
-		Code:           "InvalidDataType",
-		Description:    "The SQL expression contains an invalid data type.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidTextEncoding: {
-		Code:           "InvalidTextEncoding",
-		Description:    "Invalid encoding type. Only UTF-8 encoding is supported at this time.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidTableAlias: {
-		Code:           "InvalidTableAlias",
-		Description:    "The SQL expression contains an invalid table alias.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrMissingRequiredParameter: {
-		Code:           "MissingRequiredParameter",
-		Description:    "The SelectRequest entity is missing a required parameter. Check the service documentation and try again.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrObjectSerializationConflict: {
-		Code:           "ObjectSerializationConflict",
-		Description:    "The SelectRequest entity can only contain one of CSV or JSON. Check the service documentation and try again.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrUnsupportedSQLOperation: {
-		Code:           "UnsupportedSqlOperation",
-		Description:    "Encountered an unsupported SQL operation.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrUnsupportedSQLStructure: {
-		Code:           "UnsupportedSqlStructure",
-		Description:    "Encountered an unsupported SQL structure. Check the SQL Reference.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrUnsupportedSyntax: {
-		Code:           "UnsupportedSyntax",
-		Description:    "Encountered invalid syntax.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
 	ErrUnsupportedRangeHeader: {
 		Code:           "UnsupportedRangeHeader",
 		Description:    "Range header is not supported for this operation.",
 		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrLexerInvalidChar: {
-		Code:           "LexerInvalidChar",
-		Description:    "The SQL expression contains an invalid character.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrLexerInvalidOperator: {
-		Code:           "LexerInvalidOperator",
-		Description:    "The SQL expression contains an invalid literal.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrLexerInvalidLiteral: {
-		Code:           "LexerInvalidLiteral",
-		Description:    "The SQL expression contains an invalid operator.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrLexerInvalidIONLiteral: {
-		Code:           "LexerInvalidIONLiteral",
-		Description:    "The SQL expression contains an invalid operator.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedDatePart: {
-		Code:           "ParseExpectedDatePart",
-		Description:    "Did not find the expected date part in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedKeyword: {
-		Code:           "ParseExpectedKeyword",
-		Description:    "Did not find the expected keyword in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedTokenType: {
-		Code:           "ParseExpectedTokenType",
-		Description:    "Did not find the expected token in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpected2TokenTypes: {
-		Code:           "ParseExpected2TokenTypes",
-		Description:    "Did not find the expected token in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedNumber: {
-		Code:           "ParseExpectedNumber",
-		Description:    "Did not find the expected number in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedRightParenBuiltinFunctionCall: {
-		Code:           "ParseExpectedRightParenBuiltinFunctionCall",
-		Description:    "Did not find the expected right parenthesis character in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedTypeName: {
-		Code:           "ParseExpectedTypeName",
-		Description:    "Did not find the expected type name in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedWhenClause: {
-		Code:           "ParseExpectedWhenClause",
-		Description:    "Did not find the expected WHEN clause in the SQL expression. CASE is not supported.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedToken: {
-		Code:           "ParseUnsupportedToken",
-		Description:    "The SQL expression contains an unsupported token.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedLiteralsGroupBy: {
-		Code:           "ParseUnsupportedLiteralsGroupBy",
-		Description:    "The SQL expression contains an unsupported use of GROUP BY.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedMember: {
-		Code:           "ParseExpectedMember",
-		Description:    "The SQL expression contains an unsupported use of MEMBER.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedSelect: {
-		Code:           "ParseUnsupportedSelect",
-		Description:    "The SQL expression contains an unsupported use of SELECT.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedCase: {
-		Code:           "ParseUnsupportedCase",
-		Description:    "The SQL expression contains an unsupported use of CASE.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedCaseClause: {
-		Code:           "ParseUnsupportedCaseClause",
-		Description:    "The SQL expression contains an unsupported use of CASE.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedAlias: {
-		Code:           "ParseUnsupportedAlias",
-		Description:    "The SQL expression contains an unsupported use of ALIAS.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedSyntax: {
-		Code:           "ParseUnsupportedSyntax",
-		Description:    "The SQL expression contains unsupported syntax.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnknownOperator: {
-		Code:           "ParseUnknownOperator",
-		Description:    "The SQL expression contains an invalid operator.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseMissingIdentAfterAt: {
-		Code:           "ParseMissingIdentAfterAt",
-		Description:    "Did not find the expected identifier after the @ symbol in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnexpectedOperator: {
-		Code:           "ParseUnexpectedOperator",
-		Description:    "The SQL expression contains an unexpected operator.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnexpectedTerm: {
-		Code:           "ParseUnexpectedTerm",
-		Description:    "The SQL expression contains an unexpected term.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnexpectedToken: {
-		Code:           "ParseUnexpectedToken",
-		Description:    "The SQL expression contains an unexpected token.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnexpectedKeyword: {
-		Code:           "ParseUnexpectedKeyword",
-		Description:    "The SQL expression contains an unexpected keyword.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedExpression: {
-		Code:           "ParseExpectedExpression",
-		Description:    "Did not find the expected SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedLeftParenAfterCast: {
-		Code:           "ParseExpectedLeftParenAfterCast",
-		Description:    "Did not find expected the left parenthesis in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedLeftParenValueConstructor: {
-		Code:           "ParseExpectedLeftParenValueConstructor",
-		Description:    "Did not find expected the left parenthesis in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedLeftParenBuiltinFunctionCall: {
-		Code:           "ParseExpectedLeftParenBuiltinFunctionCall",
-		Description:    "Did not find the expected left parenthesis in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedArgumentDelimiter: {
-		Code:           "ParseExpectedArgumentDelimiter",
-		Description:    "Did not find the expected argument delimiter in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseCastArity: {
-		Code:           "ParseCastArity",
-		Description:    "The SQL expression CAST has incorrect arity.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseInvalidTypeParam: {
-		Code:           "ParseInvalidTypeParam",
-		Description:    "The SQL expression contains an invalid parameter value.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseEmptySelect: {
-		Code:           "ParseEmptySelect",
-		Description:    "The SQL expression contains an empty SELECT.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseSelectMissingFrom: {
-		Code:           "ParseSelectMissingFrom",
-		Description:    "GROUP is not supported in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedIdentForGroupName: {
-		Code:           "ParseExpectedIdentForGroupName",
-		Description:    "GROUP is not supported in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedIdentForAlias: {
-		Code:           "ParseExpectedIdentForAlias",
-		Description:    "Did not find the expected identifier for the alias in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseUnsupportedCallWithStar: {
-		Code:           "ParseUnsupportedCallWithStar",
-		Description:    "Only COUNT with (*) as a parameter is supported in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseNonUnaryAggregateFunctionCall: {
-		Code:           "ParseNonUnaryAggregateFunctionCall",
-		Description:    "Only one argument is supported for aggregate functions in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseMalformedJoin: {
-		Code:           "ParseMalformedJoin",
-		Description:    "JOIN is not supported in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseExpectedIdentForAt: {
-		Code:           "ParseExpectedIdentForAt",
-		Description:    "Did not find the expected identifier for AT name in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseAsteriskIsNotAloneInSelectList: {
-		Code:           "ParseAsteriskIsNotAloneInSelectList",
-		Description:    "Other expressions are not allowed in the SELECT list when '*' is used without dot notation in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseCannotMixSqbAndWildcardInSelectList: {
-		Code:           "ParseCannotMixSqbAndWildcardInSelectList",
-		Description:    "Cannot mix [] and * in the same expression in a SELECT list in SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrParseInvalidContextForWildcardInSelectList: {
-		Code:           "ParseInvalidContextForWildcardInSelectList",
-		Description:    "Invalid use of * in SELECT list in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrIncorrectSQLFunctionArgumentType: {
-		Code:           "IncorrectSqlFunctionArgumentType",
-		Description:    "Incorrect type of arguments in function call in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrValueParseFailure: {
-		Code:           "ValueParseFailure",
-		Description:    "Time stamp parse failure in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorInvalidArguments: {
-		Code:           "EvaluatorInvalidArguments",
-		Description:    "Incorrect number of arguments in the function call in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrIntegerOverflow: {
-		Code:           "IntegerOverflow",
-		Description:    "Int overflow or underflow in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrLikeInvalidInputs: {
-		Code:           "LikeInvalidInputs",
-		Description:    "Invalid argument given to the LIKE clause in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrCastFailed: {
-		Code:           "CastFailed",
-		Description:    "Attempt to convert from one data type to another using CAST failed in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidCast: {
-		Code:           "InvalidCast",
-		Description:    "Attempt to convert from one data type to another using CAST failed in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorInvalidTimestampFormatPattern: {
-		Code:           "EvaluatorInvalidTimestampFormatPattern",
-		Description:    "Time stamp format pattern requires additional fields in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorInvalidTimestampFormatPatternSymbolForParsing: {
-		Code:           "EvaluatorInvalidTimestampFormatPatternSymbolForParsing",
-		Description:    "Time stamp format pattern contains a valid format symbol that cannot be applied to time stamp parsing in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorTimestampFormatPatternDuplicateFields: {
-		Code:           "EvaluatorTimestampFormatPatternDuplicateFields",
-		Description:    "Time stamp format pattern contains multiple format specifiers representing the time stamp field in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorTimestampFormatPatternHourClockAmPmMismatch: {
-		Code:           "EvaluatorUnterminatedTimestampFormatPatternToken",
-		Description:    "Time stamp format pattern contains unterminated token in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorUnterminatedTimestampFormatPatternToken: {
-		Code:           "EvaluatorInvalidTimestampFormatPatternToken",
-		Description:    "Time stamp format pattern contains an invalid token in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorInvalidTimestampFormatPatternToken: {
-		Code:           "EvaluatorInvalidTimestampFormatPatternToken",
-		Description:    "Time stamp format pattern contains an invalid token in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorInvalidTimestampFormatPatternSymbol: {
-		Code:           "EvaluatorInvalidTimestampFormatPatternSymbol",
-		Description:    "Time stamp format pattern contains an invalid symbol in the SQL expression.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrEvaluatorBindingDoesNotExist: {
-		Code:           "ErrEvaluatorBindingDoesNotExist",
-		Description:    "A column name or a path provided does not exist in the SQL expression",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrMissingHeaders: {
-		Code:           "MissingHeaders",
-		Description:    "Some headers in the query are missing from the file. Check the file and try again.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidColumnIndex: {
-		Code:           "InvalidColumnIndex",
-		Description:    "The column index is invalid. Please check the service documentation and try again.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrInvalidDecompressedSize: {
-		Code:           "XMinioInvalidDecompressedSize",
-		Description:    "The data provided is unfit for decompression",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAddUserInvalidArgument: {
-		Code:           "XMinioInvalidIAMCredentials",
-		Description:    "Credential is not allowed to be same as admin access key",
-		HTTPStatusCode: http.StatusForbidden,
-	},
-	ErrAdminResourceInvalidArgument: {
-		Code:           "XMinioInvalidResource",
-		Description:    "Policy, user or group names are not allowed to begin or end with space characters",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminAccountNotEligible: {
-		Code:           "XMinioInvalidIAMCredentials",
-		Description:    "The administrator key is not eligible for this operation",
-		HTTPStatusCode: http.StatusForbidden,
-	},
-	ErrAccountNotEligible: {
-		Code:           "XMinioInvalidIAMCredentials",
-		Description:    "The account key is not eligible for this operation",
-		HTTPStatusCode: http.StatusForbidden,
-	},
-	ErrAdminServiceAccountNotFound: {
-		Code:           "XMinioInvalidIAMCredentials",
-		Description:    "The specified service account is not found",
-		HTTPStatusCode: http.StatusNotFound,
 	},
 	ErrPostPolicyConditionInvalidFormat: {
 		Code:           "PostPolicyInvalidKeyName",
@@ -2099,538 +959,123 @@ var errorCodes = errorCodeMap{
 		Description:    "Invalid checksum provided.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-	ErrLambdaARNInvalid: {
-		Code:           "LambdaARNInvalid",
-		Description:    "The specified lambda ARN is invalid",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrLambdaARNNotFound: {
-		Code:           "LambdaARNNotFound",
-		Description:    "The specified lambda ARN does not exist",
-		HTTPStatusCode: http.StatusNotFound,
-	},
-	ErrPolicyAlreadyAttached: {
-		Code:           "XMinioPolicyAlreadyAttached",
-		Description:    "The specified policy is already attached.",
-		HTTPStatusCode: http.StatusConflict,
-	},
-	ErrPolicyNotAttached: {
-		Code:           "XMinioPolicyNotAttached",
-		Description:    "The specified policy is not found.",
-		HTTPStatusCode: http.StatusNotFound,
-	},
 	ErrInvalidAttributeName: {
 		Code:           "InvalidArgument",
 		Description:    "Invalid attribute name specified.",
 		HTTPStatusCode: http.StatusBadRequest,
 	},
-	ErrAdminLDAPNotEnabled: {
-		Code:           "XMinioLDAPNotEnabled",
-		Description:    "LDAP is not enabled. LDAP must be enabled to make LDAP requests.",
-		HTTPStatusCode: http.StatusNotImplemented,
-	},
-	ErrAdminLDAPExpectedLoginName: {
-		Code:           "XMinioLDAPExpectedLoginName",
-		Description:    "Expected LDAP short username but was given full DN.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAdminInvalidGroupName: {
-		Code:           "XMinioInvalidGroupName",
-		Description:    "The group name is invalid.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
-	ErrAddUserValidUTF: {
-		Code:           "XMinioInvalidUTF",
-		Description:    "Invalid UTF-8 character detected.",
-		HTTPStatusCode: http.StatusBadRequest,
-	},
 }
 
-// toAPIErrorCode - Converts embedded errors. Convenience
-// function written to handle all cases where we have known types of
-// errors returned by underlying layers.
-func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
+var (
+	errInvalidRange       = errors.New("invalid range")
+	errInvalidRangeSource = errors.New("range exceeds source object size")
+	errSignatureMismatch  = errors.New("signature does not match")
+)
+
+// InvalidRange - invalid range typed error.
+type InvalidRange struct {
+	OffsetBegin  int64
+	OffsetEnd    int64
+	ResourceSize int64
+}
+
+func (e InvalidRange) Error() string {
+	return fmt.Sprintf("The requested range 'bytes=%d-%d' is not satisfiable", e.OffsetBegin, e.OffsetEnd)
+}
+
+func isErrInvalidRange(err error) bool {
+	if errors.Is(err, errInvalidRange) {
+		return true
+	}
+	_, ok := err.(InvalidRange)
+	return ok
+}
+
+func toAPIErrorCode(err error) APIErrorCode {
 	if err == nil {
 		return ErrNone
 	}
-
-	// Errors that are generated by net.Conn and any context errors must be handled here.
-	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-		return ErrRequestTimedout
+	var code APIErrorCode
+	if errors.As(err, &code) {
+		return code
 	}
-
-	// Only return ErrClientDisconnected if the provided context is actually canceled.
-	// This way downstream context.Canceled will still report ErrRequestTimedout
-	if contextCanceled(ctx) && errors.Is(ctx.Err(), context.Canceled) {
-		return ErrClientDisconnected
+	switch {
+	case isErrInvalidRange(err):
+		return ErrInvalidRange
+	case errors.Is(err, objectlock.ErrInvalidRetentionDate):
+		return ErrInvalidRetentionDate
+	case errors.Is(err, objectlock.ErrPastObjectLockRetainDate):
+		return ErrPastObjectLockRetainDate
+	case errors.Is(err, objectlock.ErrUnknownWORMModeDirective):
+		return ErrUnknownWORMModeDirective
+	case errors.Is(err, objectlock.ErrObjectLockInvalidHeaders):
+		return ErrObjectLockInvalidHeaders
+	case errors.Is(err, errSignatureMismatch):
+		return ErrSignatureDoesNotMatch
+	case errors.Is(err, errMalformedEncoding), errors.Is(err, errChunkTooBig), errors.Is(err, errLineTooLong):
+		return ErrBadRequest
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return ErrIncompleteBody
+	case errors.Is(err, ioutil.ErrOverread):
+		return ErrExcessData
+	case errors.Is(err, hash.ErrInvalidChecksum):
+		return ErrInvalidChecksum
+	case errors.Is(err, crypto.ErrInvalidCustomerAlgorithm):
+		return ErrInvalidSSECustomerAlgorithm
+	case errors.Is(err, crypto.ErrMissingCustomerKey):
+		return ErrMissingSSECustomerKey
+	case errors.Is(err, crypto.ErrInvalidCustomerKey):
+		return ErrAccessDenied
+	case errors.Is(err, crypto.ErrMissingCustomerKeyMD5):
+		return ErrMissingSSECustomerKeyMD5
+	case errors.Is(err, crypto.ErrCustomerKeyMD5Mismatch):
+		return ErrSSECustomerKeyMD5Mismatch
+	case errors.Is(err, crypto.ErrInvalidEncryptionMethod):
+		return ErrInvalidEncryptionMethod
+	case errors.Is(err, crypto.ErrInvalidEncryptionKeyID):
+		return ErrInvalidEncryptionKeyID
+	case errors.Is(err, crypto.ErrIncompatibleEncryptionMethod):
+		return ErrIncompatibleEncryptionMethod
 	}
-
-	// Unwrap the error first
-	err = unwrapAll(err)
-
-	switch err {
-	case errInvalidArgument:
-		apiErr = ErrAdminInvalidArgument
-	case errNoSuchPolicy:
-		apiErr = ErrAdminNoSuchPolicy
-	case errNoSuchUser:
-		apiErr = ErrAdminNoSuchUser
-	case errNoSuchUserLDAPWarn:
-		apiErr = ErrAdminNoSuchUserLDAPWarn
-	case errNoSuchServiceAccount:
-		apiErr = ErrAdminServiceAccountNotFound
-	case errNoSuchAccessKey:
-		apiErr = ErrAdminNoSuchAccessKey
-	case errNoSuchGroup:
-		apiErr = ErrAdminNoSuchGroup
-	case errGroupNotEmpty:
-		apiErr = ErrAdminGroupNotEmpty
-	case errGroupNameContainsReservedChars:
-		apiErr = ErrAdminInvalidGroupName
-	case errNoSuchJob:
-		apiErr = ErrAdminNoSuchJob
-	case errNoPolicyToAttachOrDetach:
-		apiErr = ErrAdminPolicyChangeAlreadyApplied
-	case errSignatureMismatch:
-		apiErr = ErrSignatureDoesNotMatch
-	case errInvalidRange:
-		apiErr = ErrInvalidRange
-	case errDataTooLarge:
-		apiErr = ErrEntityTooLarge
-	case errDataTooSmall:
-		apiErr = ErrEntityTooSmall
-	case errAuthentication:
-		apiErr = ErrAccessDenied
-	case auth.ErrContainsReservedChars:
-		apiErr = ErrAdminInvalidAccessKey
-	case auth.ErrInvalidAccessKeyLength:
-		apiErr = ErrAdminInvalidAccessKey
-	case auth.ErrInvalidSecretKeyLength:
-		apiErr = ErrAdminInvalidSecretKey
-	case auth.ErrNoAccessKeyWithSecretKey:
-		apiErr = ErrAdminNoAccessKey
-	case auth.ErrNoSecretKeyWithAccessKey:
-		apiErr = ErrAdminNoSecretKey
-	case errInvalidStorageClass:
-		apiErr = ErrInvalidStorageClass
-	case errErasureReadQuorum:
-		apiErr = ErrSlowDownRead
-	case errErasureWriteQuorum:
-		apiErr = ErrSlowDownWrite
-	case errMaxVersionsExceeded:
-		apiErr = ErrMaxVersionsExceeded
-	// SSE errors
-	case errInvalidEncryptionParameters:
-		apiErr = ErrInvalidEncryptionParameters
-	case errInvalidEncryptionParametersSSEC:
-		apiErr = ErrInvalidEncryptionParametersSSEC
-	case crypto.ErrInvalidEncryptionMethod:
-		apiErr = ErrInvalidEncryptionMethod
-	case crypto.ErrInvalidEncryptionKeyID:
-		apiErr = ErrInvalidEncryptionKeyID
-	case crypto.ErrInvalidCustomerAlgorithm:
-		apiErr = ErrInvalidSSECustomerAlgorithm
-	case crypto.ErrMissingCustomerKey:
-		apiErr = ErrMissingSSECustomerKey
-	case crypto.ErrMissingCustomerKeyMD5:
-		apiErr = ErrMissingSSECustomerKeyMD5
-	case crypto.ErrCustomerKeyMD5Mismatch:
-		apiErr = ErrSSECustomerKeyMD5Mismatch
-	case errObjectTampered:
-		apiErr = ErrObjectTampered
-	case errEncryptedObject:
-		apiErr = ErrSSEEncryptedObject
-	case errInvalidSSEParameters:
-		apiErr = ErrInvalidSSECustomerParameters
-	case crypto.ErrInvalidCustomerKey, crypto.ErrSecretKeyMismatch:
-		apiErr = ErrAccessDenied // no access without correct key
-	case crypto.ErrIncompatibleEncryptionMethod:
-		apiErr = ErrIncompatibleEncryptionMethod
-	case errKMSNotConfigured:
-		apiErr = ErrKMSNotConfigured
-	case errKMSKeyNotFound:
-		apiErr = ErrKMSKeyNotFoundException
-	case errKMSDefaultKeyAlreadyConfigured:
-		apiErr = ErrKMSDefaultKeyAlreadyConfigured
-	case context.Canceled:
-		apiErr = ErrClientDisconnected
-	case context.DeadlineExceeded:
-		apiErr = ErrRequestTimedout
-	case objectlock.ErrInvalidRetentionDate:
-		apiErr = ErrInvalidRetentionDate
-	case objectlock.ErrPastObjectLockRetainDate:
-		apiErr = ErrPastObjectLockRetainDate
-	case objectlock.ErrUnknownWORMModeDirective:
-		apiErr = ErrUnknownWORMModeDirective
-	case objectlock.ErrObjectLockInvalidHeaders:
-		apiErr = ErrObjectLockInvalidHeaders
-	case objectlock.ErrMalformedXML:
-		apiErr = ErrMalformedXML
-	case errInvalidMaxParts:
-		apiErr = ErrInvalidMaxParts
-	case ioutil.ErrOverread:
-		apiErr = ErrExcessData
-	case errServerNotInitialized:
-		apiErr = ErrServerNotInitialized
-	case errBucketMetadataNotInitialized:
-		apiErr = ErrBucketMetadataNotInitialized
-	case hash.ErrInvalidChecksum:
-		apiErr = ErrInvalidChecksum
-	}
-
-	// Compression errors
-	if err == errInvalidDecompressedSize {
-		apiErr = ErrInvalidDecompressedSize
-	}
-
-	if apiErr != ErrNone {
-		// If there was a match in the above switch case.
-		return apiErr
-	}
-
-	// etcd specific errors, a key is always a bucket for us return
-	// ErrNoSuchBucket in such a case.
-	if errors.Is(err, dns.ErrNoEntriesFound) {
-		return ErrNoSuchBucket
-	}
-
 	switch err.(type) {
-	case StorageFull:
-		apiErr = ErrStorageFull
 	case hash.BadDigest:
-		apiErr = ErrBadDigest
-	case AllAccessDisabled:
-		apiErr = ErrAllAccessDisabled
-	case IncompleteBody:
-		apiErr = ErrIncompleteBody
-	case ObjectExistsAsDirectory:
-		apiErr = ErrObjectExistsAsDirectory
-	case PrefixAccessDenied:
-		apiErr = ErrAccessDenied
-	case BucketNameInvalid:
-		apiErr = ErrInvalidBucketName
-	case BucketNotFound:
-		apiErr = ErrNoSuchBucket
-	case BucketAlreadyOwnedByYou:
-		apiErr = ErrBucketAlreadyOwnedByYou
-	case BucketNotEmpty:
-		apiErr = ErrBucketNotEmpty
-	case BucketAlreadyExists:
-		apiErr = ErrBucketAlreadyExists
-	case BucketExists:
-		apiErr = ErrBucketAlreadyOwnedByYou
-	case ObjectNotFound:
-		apiErr = ErrNoSuchKey
-	case MethodNotAllowed:
-		apiErr = ErrMethodNotAllowed
-	case ObjectLocked:
-		apiErr = ErrObjectLocked
-	case InvalidVersionID:
-		apiErr = ErrInvalidVersionID
-	case VersionNotFound:
-		apiErr = ErrNoSuchVersion
-	case ObjectAlreadyExists:
-		apiErr = ErrMethodNotAllowed
-	case ObjectNameInvalid:
-		apiErr = ErrInvalidObjectName
-	case ObjectNamePrefixAsSlash:
-		apiErr = ErrInvalidObjectNamePrefixSlash
-	case InvalidUploadID:
-		apiErr = ErrNoSuchUpload
-	case InvalidPart:
-		apiErr = ErrInvalidPart
-	case InsufficientWriteQuorum:
-		apiErr = ErrSlowDownWrite
-	case InsufficientReadQuorum:
-		apiErr = ErrSlowDownRead
-	case InvalidUploadIDKeyCombination:
-		apiErr = ErrNotImplemented
-	case MalformedUploadID:
-		apiErr = ErrNoSuchUpload
-	case PartTooSmall:
-		apiErr = ErrEntityTooSmall
-	case SignatureDoesNotMatch:
-		apiErr = ErrSignatureDoesNotMatch
+		return ErrBadDigest
 	case hash.SHA256Mismatch:
-		apiErr = ErrContentSHA256Mismatch
+		return ErrContentSHA256Mismatch
 	case hash.ChecksumMismatch:
-		apiErr = ErrContentChecksumMismatch
+		return ErrContentChecksumMismatch
+	case hash.SizeMismatch:
+		return ErrIncompleteBody
 	case hash.SizeTooSmall:
-		apiErr = ErrEntityTooSmall
+		return ErrEntityTooSmall
 	case hash.SizeTooLarge:
-		apiErr = ErrEntityTooLarge
-	case NotImplemented:
-		apiErr = ErrNotImplemented
-	case PartTooBig:
-		apiErr = ErrEntityTooLarge
-	case UnsupportedMetadata:
-		apiErr = ErrUnsupportedMetadata
-	case BucketPolicyNotFound:
-		apiErr = ErrNoSuchBucketPolicy
-	case BucketLifecycleNotFound:
-		apiErr = ErrNoSuchLifecycleConfiguration
-	case BucketSSEConfigNotFound:
-		apiErr = ErrNoSuchBucketSSEConfig
-	case BucketTaggingNotFound:
-		apiErr = ErrBucketTaggingNotFound
-	case BucketObjectLockConfigNotFound:
-		apiErr = ErrObjectLockConfigurationNotFound
-	case BucketQuotaConfigNotFound:
-		apiErr = ErrAdminNoSuchQuotaConfiguration
-	case BucketReplicationConfigNotFound:
-		apiErr = ErrReplicationConfigurationNotFoundError
-	case BucketRemoteDestinationNotFound:
-		apiErr = ErrRemoteDestinationNotFoundError
-	case BucketRemoteTargetNotFound:
-		apiErr = ErrRemoteTargetNotFoundError
-	case RemoteTargetConnectionErr:
-		apiErr = ErrReplicationRemoteConnectionError
-	case BucketRemoteAlreadyExists:
-		apiErr = ErrBucketRemoteAlreadyExists
-	case BucketRemoteLabelInUse:
-		apiErr = ErrBucketRemoteLabelInUse
-	case BucketRemoteArnTypeInvalid:
-		apiErr = ErrBucketRemoteArnTypeInvalid
-	case BucketRemoteArnInvalid:
-		apiErr = ErrBucketRemoteArnInvalid
-	case BucketRemoteRemoveDisallowed:
-		apiErr = ErrBucketRemoteRemoveDisallowed
-	case BucketRemoteTargetNotVersioned:
-		apiErr = ErrRemoteTargetNotVersionedError
-	case BucketReplicationSourceNotVersioned:
-		apiErr = ErrReplicationSourceNotVersionedError
-	case TransitionStorageClassNotFound:
-		apiErr = ErrTransitionStorageClassNotFoundError
-	case InvalidObjectState:
-		apiErr = ErrInvalidObjectState
-	case PreConditionFailed:
-		apiErr = ErrPreconditionFailed
-	case BucketQuotaExceeded:
-		apiErr = ErrAdminBucketQuotaExceeded
-	case *event.ErrInvalidEventName:
-		apiErr = ErrEventNotification
-	case *event.ErrInvalidARN:
-		apiErr = ErrARNNotification
-	case *event.ErrARNNotFound:
-		apiErr = ErrARNNotification
-	case *levent.ErrInvalidARN:
-		apiErr = ErrLambdaARNInvalid
-	case *levent.ErrARNNotFound:
-		apiErr = ErrLambdaARNNotFound
-	case *event.ErrUnknownRegion:
-		apiErr = ErrRegionNotification
-	case *event.ErrInvalidFilterName:
-		apiErr = ErrFilterNameInvalid
-	case *event.ErrFilterNamePrefix:
-		apiErr = ErrFilterNamePrefix
-	case *event.ErrFilterNameSuffix:
-		apiErr = ErrFilterNameSuffix
-	case *event.ErrInvalidFilterValue:
-		apiErr = ErrFilterValueInvalid
-	case *event.ErrDuplicateEventName:
-		apiErr = ErrOverlappingConfigs
-	case *event.ErrDuplicateQueueConfiguration:
-		apiErr = ErrOverlappingFilterNotification
-	case *event.ErrUnsupportedConfiguration:
-		apiErr = ErrUnsupportedNotification
-	case OperationTimedOut:
-		apiErr = ErrRequestTimedout
-	case BackendDown:
-		apiErr = ErrBackendDown
-	case ObjectNameTooLong:
-		apiErr = ErrKeyTooLongError
-	case dns.ErrInvalidBucketName:
-		apiErr = ErrInvalidBucketName
-	case dns.ErrBucketConflict:
-		apiErr = ErrBucketAlreadyExists
-	default:
-		if strings.Contains(err.Error(), "request declared a Content-Length") {
-			apiErr = ErrIncompleteBody
-		} else {
-			apiErr = ErrInternalError
-		}
+		return ErrEntityTooLarge
 	}
-
-	return apiErr
+	// Never expose an arbitrary backend error to a client.
+	return ErrInternalError
 }
 
-var noError = APIError{}
-
-// toAPIError - Converts embedded errors. Convenience
-// function written to handle all cases where we have known types of
-// errors returned by underlying layers.
-func toAPIError(ctx context.Context, err error) APIError {
-	if err == nil {
-		return noError
+func toAPIError(err error) APIError {
+	apiErr := errorCodes.ToAPIErr(toAPIErrorCode(err))
+	var rs InvalidRange
+	if errors.As(err, &rs) {
+		apiErr.ObjectSize = strconv.FormatInt(rs.ResourceSize, 10)
+		apiErr.RangeRequested = fmt.Sprintf("%d-%d", rs.OffsetBegin, rs.OffsetEnd)
 	}
-
-	apiErr := errorCodes.ToAPIErr(toAPIErrorCode(ctx, err))
-	switch apiErr.Code {
-	case "NotImplemented":
-		apiErr = APIError{
-			Code:           apiErr.Code,
-			Description:    fmt.Sprintf("%s (%v)", apiErr.Description, err),
-			HTTPStatusCode: apiErr.HTTPStatusCode,
-		}
-	case "XMinioBackendDown":
-		apiErr.Description = fmt.Sprintf("%s (%v)", apiErr.Description, err)
-	case "InternalError":
-		// If we see an internal error try to interpret
-		// any underlying errors if possible depending on
-		// their internal error types.
-		switch e := err.(type) {
-		case kms.Error:
-			apiErr = APIError{
-				Code:           e.APICode,
-				Description:    e.Err,
-				HTTPStatusCode: e.Code,
-			}
-		case batchReplicationJobError:
-			apiErr = APIError{
-				Description:    e.Description,
-				Code:           e.Code,
-				HTTPStatusCode: e.HTTPStatusCode,
-			}
-		case InvalidRange:
-			apiErr = APIError{
-				Code:           "InvalidRange",
-				Description:    e.Error(),
-				HTTPStatusCode: errorCodes[ErrInvalidRange].HTTPStatusCode,
-				ObjectSize:     strconv.FormatInt(e.ResourceSize, 10),
-				RangeRequested: fmt.Sprintf("%d-%d", e.OffsetBegin, e.OffsetEnd),
-			}
-		case InvalidArgument:
-			apiErr = APIError{
-				Code:           "InvalidArgument",
-				Description:    e.Error(),
-				HTTPStatusCode: errorCodes[ErrInvalidRequest].HTTPStatusCode,
-			}
-		case *xml.SyntaxError:
-			apiErr = APIError{
-				Code:           "MalformedXML",
-				Description:    fmt.Sprintf("%s (%s)", errorCodes[ErrMalformedXML].Description, e),
-				HTTPStatusCode: errorCodes[ErrMalformedXML].HTTPStatusCode,
-			}
-		case url.EscapeError:
-			apiErr = APIError{
-				Code:           "XMinioInvalidObjectName",
-				Description:    fmt.Sprintf("%s (%s)", errorCodes[ErrInvalidObjectName].Description, e),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case versioning.Error:
-			apiErr = APIError{
-				Code:           "IllegalVersioningConfigurationException",
-				Description:    fmt.Sprintf("Versioning configuration specified in the request is invalid. (%s)", e),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case lifecycle.Error:
-			apiErr = APIError{
-				Code:           "InvalidArgument",
-				Description:    e.Error(),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case replication.Error:
-			apiErr = APIError{
-				Code:           "MalformedXML",
-				Description:    e.Error(),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case tags.Error:
-			apiErr = APIError{
-				Code:           e.Code(),
-				Description:    e.Error(),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case policy.Error:
-			apiErr = APIError{
-				Code:           "MalformedPolicy",
-				Description:    e.Error(),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case crypto.Error:
-			apiErr = APIError{
-				Code:           "XMinioEncryptionError",
-				Description:    e.Error(),
-				HTTPStatusCode: http.StatusBadRequest,
-			}
-		case minio.ErrorResponse:
-			apiErr = APIError{
-				Code:           e.Code,
-				Description:    e.Message,
-				HTTPStatusCode: e.StatusCode,
-			}
-			if strings.Contains(e.Message, "KMS is not configured") {
-				apiErr = APIError{
-					Code:           "NotImplemented",
-					Description:    e.Message,
-					HTTPStatusCode: http.StatusNotImplemented,
-				}
-			}
-		case *googleapi.Error:
-			apiErr = APIError{
-				Code:           "XGCSInternalError",
-				Description:    e.Message,
-				HTTPStatusCode: e.Code,
-			}
-			// GCS may send multiple errors, just pick the first one
-			// since S3 only sends one Error XML response.
-			if len(e.Errors) >= 1 {
-				apiErr.Code = e.Errors[0].Reason
-			}
-		case *azcore.ResponseError:
-			apiErr = APIError{
-				Code:           e.ErrorCode,
-				Description:    e.Error(),
-				HTTPStatusCode: e.StatusCode,
-			}
-			// Add more other SDK related errors here if any in future.
-		default:
-			//nolint:gocritic
-			if errors.Is(err, errMalformedEncoding) || errors.Is(err, errChunkTooBig) || errors.Is(err, strconv.ErrRange) {
-				apiErr = APIError{
-					Code:           "BadRequest",
-					Description:    err.Error(),
-					HTTPStatusCode: http.StatusBadRequest,
-				}
-			} else {
-				apiErr = APIError{
-					Code:           apiErr.Code,
-					Description:    fmt.Sprintf("%s: cause(%v)", apiErr.Description, err),
-					HTTPStatusCode: apiErr.HTTPStatusCode,
-				}
-			}
-		}
-	}
-
-	if apiErr.Code == "InternalError" {
-		// Make sure to log the errors which we cannot translate
-		// to a meaningful S3 API errors. This is added to aid in
-		// debugging unexpected/unhandled errors.
-		internalLogIf(ctx, err)
-	}
-
 	return apiErr
-}
-
-// getAPIError provides API Error for input API error code.
-func getAPIError(code APIErrorCode) APIError {
-	if apiErr, ok := errorCodes[code]; ok {
-		return apiErr
-	}
-	return errorCodes.ToAPIErr(ErrInternalError)
 }
 
 // getAPIErrorResponse gets in standard error and resource value and
 // provides a encodable populated response values
 func getAPIErrorResponse(ctx context.Context, err APIError, resource, requestID, hostID string) APIErrorResponse {
-	reqInfo := logger.GetReqInfo(ctx)
+	reqInfo := requestFrom(ctx)
 	return APIErrorResponse{
 		Code:             err.Code,
 		Message:          err.Description,
 		BucketName:       reqInfo.BucketName,
 		Key:              reqInfo.ObjectName,
 		Resource:         resource,
-		Region:           globalSite.Region(),
+		Region:           reqInfo.Region,
 		RequestID:        requestID,
 		HostID:           hostID,
 		ActualObjectSize: err.ObjectSize,

@@ -18,58 +18,44 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
-	"errors"
-	"fmt"
+	"crypto/sha256"
+	"encoding/xml"
+	"io"
 	"net/http"
 	"net/textproto"
-	"regexp"
+	"net/url"
 	"strings"
-	"sync/atomic"
 
-	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/handlers"
+	"github.com/minio/minio/internal/etag"
+	"github.com/minio/minio/internal/hash"
+
 	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/logger"
-	"github.com/minio/minio/internal/mcontext"
-	xnet "github.com/minio/pkg/v3/net"
 )
 
 const (
 	copyDirective    = "COPY"
 	replaceDirective = "REPLACE"
-	accessDirective  = "ACCESS"
 )
 
-// Parses location constraint from the incoming reader.
-func parseLocationConstraint(r *http.Request) (location string, s3Error APIErrorCode) {
-	// If the request has no body with content-length set to 0,
-	// we do not have to validate location constraint. Bucket will
-	// be created at default region.
-	locationConstraint := createBucketLocationConfiguration{}
-	err := xmlDecoder(r.Body, &locationConstraint, r.ContentLength)
-	if err != nil && r.ContentLength != 0 {
-		internalLogOnceIf(GlobalContext, err, "location-constraint-xml-parsing")
-		// Treat all other failures as XML parsing errors.
+// The region may be empty to accept the client's signing region.
+func parseLocationConstraint(r *http.Request, region string) (string, APIErrorCode) {
+	var config createBucketLocationConfiguration
+	data, err := readDocument(r, 1<<16)
+	if err != nil {
+		return "", toAPIErrorCode(err)
+	}
+	if len(data) != 0 && decodeXML(data, &config) != nil {
 		return "", ErrMalformedXML
-	} // else for both err as nil or io.EOF
-	location = locationConstraint.Location
-	if location == "" {
-		location = globalSite.Region()
 	}
-	if !isValidLocation(location) {
-		return location, ErrInvalidRegion
+	if config.Location == "" {
+		return region, ErrNone
 	}
-
-	return location, ErrNone
-}
-
-// Validates input location is same as configured region
-// of MinIO server.
-func isValidLocation(location string) bool {
-	region := globalSite.Region()
-	return region == "" || region == location
+	if region != "" && config.Location != region {
+		return "", ErrInvalidRegion
+	}
+	return config.Location, ErrNone
 }
 
 // Supported headers that needs to be extracted.
@@ -83,35 +69,10 @@ var supportedHeaders = []string{
 	xhttp.AmzStorageClass,
 	xhttp.AmzObjectTagging,
 	"expires",
-	xhttp.AmzBucketReplicationStatus,
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Iv",
-	"X-Minio-Replication-Encrypted-Multipart",
-	"X-Minio-Replication-Actual-Object-Size",
-	ReplicationSsecChecksumHeader,
-	// Add more supported headers here.
-}
-
-// mapping of internal headers to allowed replication headers
-var validSSEReplicationHeaders = map[string]string{
-	"X-Minio-Internal-Server-Side-Encryption-Sealed-Key":     "X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Internal-Server-Side-Encryption-Seal-Algorithm": "X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Internal-Server-Side-Encryption-Iv":             "X-Minio-Replication-Server-Side-Encryption-Iv",
-	"X-Minio-Internal-Encrypted-Multipart":                   "X-Minio-Replication-Encrypted-Multipart",
-	"X-Minio-Internal-Actual-Object-Size":                    "X-Minio-Replication-Actual-Object-Size",
-	// Add more supported headers here.
-}
-
-// mapping of replication headers to internal headers
-var replicationToInternalHeaders = map[string]string{
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key":     "X-Minio-Internal-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm": "X-Minio-Internal-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Iv":             "X-Minio-Internal-Server-Side-Encryption-Iv",
-	"X-Minio-Replication-Encrypted-Multipart":                   "X-Minio-Internal-Encrypted-Multipart",
-	"X-Minio-Replication-Actual-Object-Size":                    "X-Minio-Internal-Actual-Object-Size",
-	ReplicationSsecChecksumHeader:                               ReplicationSsecChecksumHeader,
-	// Add more supported headers here.
+	xhttp.AmzObjectLockMode,
+	xhttp.AmzObjectLockRetainUntilDate,
+	xhttp.AmzObjectLockLegalHold,
+	xhttp.AmzACL,
 }
 
 // isDirectiveValid - check if tagging-directive is valid.
@@ -193,8 +154,8 @@ func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (
 // extractMetadata extracts metadata from map values.
 func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[string]string) error {
 	if v == nil {
-		bugLogIf(ctx, errInvalidArgument)
-		return errInvalidArgument
+
+		return ErrInvalidArgument
 	}
 
 	nv := make(textproto.MIMEHeader, len(v))
@@ -207,11 +168,7 @@ func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[
 	for _, supportedHeader := range supportedHeaders {
 		value, ok := nv[http.CanonicalHeaderKey(supportedHeader)]
 		if ok {
-			if v, ok := replicationToInternalHeaders[supportedHeader]; ok {
-				m[v] = strings.Join(value, ",")
-			} else {
-				m[supportedHeader] = strings.Join(value, ",")
-			}
+			m[supportedHeader] = strings.Join(value, ",")
 		}
 	}
 
@@ -230,275 +187,108 @@ func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[
 	return nil
 }
 
-// Returns access credentials in the request Authorization header.
-func getReqAccessCred(r *http.Request, region string) (cred auth.Credentials) {
-	cred, _, _ = getReqAccessKeyV4(r, region, serviceS3)
-	if cred.AccessKey == "" {
-		cred, _, _ = getReqAccessKeyV2(r)
-	}
-	return cred
-}
-
-// Extract request params to be sent with event notification.
-func extractReqParams(r *http.Request) map[string]string {
-	if r == nil {
-		return nil
-	}
-
-	region := globalSite.Region()
-	cred := getReqAccessCred(r, region)
-
-	principalID := cred.AccessKey
-	if cred.ParentUser != "" {
-		principalID = cred.ParentUser
-	}
-
-	// Success.
-	m := map[string]string{
-		"region":          region,
-		"principalId":     principalID,
-		"sourceIPAddress": handlers.GetSourceIP(r),
-		// Add more fields here.
-	}
-	if rangeField := r.Header.Get(xhttp.Range); rangeField != "" {
-		m["range"] = rangeField
-	}
-
-	if _, ok := r.Header[xhttp.MinIOSourceReplicationRequest]; ok {
-		m[xhttp.MinIOSourceReplicationRequest] = ""
-	}
-	return m
-}
-
-// Extract response elements to be sent with event notification.
-func extractRespElements(w http.ResponseWriter) map[string]string {
-	if w == nil {
-		return map[string]string{}
-	}
-	return map[string]string{
-		"requestId":      w.Header().Get(xhttp.AmzRequestID),
-		"nodeId":         w.Header().Get(xhttp.AmzRequestHostID),
-		"content-length": w.Header().Get(xhttp.ContentLength),
-		// Add more fields here.
-	}
-}
-
-// Trims away `aws-chunked` from the content-encoding header if present.
-// Streaming signature clients can have custom content-encoding such as
-// `aws-chunked,gzip` here we need to only save `gzip`.
-// For more refer http://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-streaming.html
 func trimAwsChunkedContentEncoding(contentEnc string) (trimmedContentEnc string) {
 	if contentEnc == "" {
 		return contentEnc
 	}
 	var newEncs []string
 	for enc := range strings.SplitSeq(contentEnc, ",") {
-		if enc != streamingContentEncoding {
+		if !strings.EqualFold(strings.TrimSpace(enc), streamingContentEncoding) {
 			newEncs = append(newEncs, enc)
 		}
 	}
 	return strings.Join(newEncs, ",")
 }
 
-func collectInternodeStats(f http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		f.ServeHTTP(w, r)
-
-		tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
-		if !ok || tc == nil {
-			return
-		}
-
-		globalConnStats.incInternodeInputBytes(int64(tc.RequestRecorder.Size()))
-		globalConnStats.incInternodeOutputBytes(int64(tc.ResponseRecorder.Size()))
-	}
+func requestHostname(r *http.Request) string {
+	return (&url.URL{Host: r.Host}).Hostname()
 }
 
-func collectAPIStats(api string, f http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		resource, err := getResource(r.URL.Path, r.Host, globalDomainNames)
-		if err != nil {
-			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-
-			apiErr := errorCodes.ToAPIErr(ErrUnsupportedHostHeader)
-			apiErr.Description = fmt.Sprintf("%s: %v", apiErr.Description, err)
-
-			writeErrorResponse(r.Context(), w, apiErr, r.URL)
-			return
-		}
-
-		bucket, _ := path2BucketObject(resource)
-
-		meta, err := globalBucketMetadataSys.Get(bucket) // check if this bucket exists.
-		countBktStat := bucket != "" && bucket != minioReservedBucket && err == nil && !meta.Created.IsZero()
-		if countBktStat {
-			globalBucketHTTPStats.updateHTTPStats(bucket, api, nil)
-		}
-
-		globalHTTPStats.currentS3Requests.Inc(api)
-		f.ServeHTTP(w, r)
-		globalHTTPStats.currentS3Requests.Dec(api)
-
-		tc, _ := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
-		if tc != nil {
-			globalHTTPStats.updateStats(api, tc.ResponseRecorder)
-			globalConnStats.incS3InputBytes(int64(tc.RequestRecorder.Size()))
-			globalConnStats.incS3OutputBytes(int64(tc.ResponseRecorder.Size()))
-
-			if countBktStat {
-				globalBucketConnStats.incS3InputBytes(bucket, int64(tc.RequestRecorder.Size()))
-				globalBucketConnStats.incS3OutputBytes(bucket, int64(tc.ResponseRecorder.Size()))
-				globalBucketHTTPStats.updateHTTPStats(bucket, api, tc.ResponseRecorder)
-			}
-		}
-	}
-}
-
-// Returns "/bucketName/objectName" for path-style or virtual-host-style requests.
-func getResource(path string, host string, domains []string) (string, error) {
-	if len(domains) == 0 {
-		return path, nil
-	}
-
-	// If virtual-host-style is enabled construct the "resource" properly.
-	xhost, err := xnet.ParseHost(host)
-	if err != nil {
-		return "", err
-	}
-
+// getResource builds the canonical resource used by Signature V2. Object
+// keys are opaque strings, so do not normalize slashes or dot components.
+func getResource(path, host string, domains []string) (string, error) {
+	name := strings.ToLower((&url.URL{Host: host}).Hostname())
 	for _, domain := range domains {
-		if xhost.Name == minioReservedBucket+"."+domain {
-			continue
+		if bucket, ok := strings.CutSuffix(name, "."+domain); ok && bucket != "" {
+			return "/" + bucket + path, nil
 		}
-		if !strings.HasSuffix(xhost.Name, "."+domain) {
-			continue
-		}
-		bucket := strings.TrimSuffix(xhost.Name, "."+domain)
-		return SlashSeparator + pathJoin(bucket, path), nil
 	}
 	return path, nil
 }
 
-var regexVersion = regexp.MustCompile(`^/minio.*/(v\d+)/.*`)
-
-func extractAPIVersion(r *http.Request) string {
-	if matches := regexVersion.FindStringSubmatch(r.URL.Path); len(matches) > 1 {
-		return matches[1]
+// decodeXML also rejects a second document or non-whitespace after the root.
+func decodeXML(data []byte, out any) error {
+	d := xml.NewDecoder(bytes.NewReader(data))
+	if err := d.Decode(out); err != nil {
+		return ErrMalformedXML
 	}
-	return "unknown"
-}
-
-func methodNotAllowedHandler(api string) func(w http.ResponseWriter, r *http.Request) {
-	return errorResponseHandler
-}
-
-// If none of the http routes match respond with appropriate errors
-func errorResponseHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodOptions {
-		return
-	}
-	desc := "Do not upgrade one server at a time - please follow the recommended guidelines mentioned here https://github.com/minio/minio#upgrading-minio for your environment"
-	switch {
-	case strings.HasPrefix(r.URL.Path, peerRESTPrefix):
-		writeErrorResponseString(r.Context(), w, APIError{
-			Code:           "XMinioPeerVersionMismatch",
-			Description:    desc,
-			HTTPStatusCode: http.StatusUpgradeRequired,
-		}, r.URL)
-	case strings.HasPrefix(r.URL.Path, storageRESTPrefix):
-		writeErrorResponseString(r.Context(), w, APIError{
-			Code:           "XMinioStorageVersionMismatch",
-			Description:    desc,
-			HTTPStatusCode: http.StatusUpgradeRequired,
-		}, r.URL)
-	case strings.HasPrefix(r.URL.Path, adminPathPrefix):
-		var desc string
-		version := extractAPIVersion(r)
-		switch version {
-		case "v1", madmin.AdminAPIVersionV2:
-			desc = fmt.Sprintf("Server expects client requests with 'admin' API version '%s', found '%s', please upgrade the client to latest releases", madmin.AdminAPIVersion, version)
-		case madmin.AdminAPIVersion:
-			desc = fmt.Sprintf("This 'admin' API is not supported by server in '%s'", getMinioMode())
+	for {
+		t, err := d.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return ErrMalformedXML
+		}
+		switch token := t.(type) {
+		case xml.Comment, xml.ProcInst:
+		case xml.CharData:
+			if len(bytes.TrimSpace(token)) != 0 {
+				return ErrMalformedXML
+			}
 		default:
-			desc = fmt.Sprintf("Unexpected client 'admin' API version found '%s', expected '%s', please downgrade the client to older releases", version, madmin.AdminAPIVersion)
+			return ErrMalformedXML
 		}
-		writeErrorResponseJSON(r.Context(), w, APIError{
-			Code:           "XMinioAdminVersionMismatch",
-			Description:    desc,
-			HTTPStatusCode: http.StatusUpgradeRequired,
-		}, r.URL)
-	default:
-		defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-		defer atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
-
-		// When we are not running in S3 Express mode, generate appropriate error
-		// for x-amz-write-offset HEADER specified.
-		if _, ok := r.Header[xhttp.AmzWriteOffsetBytes]; ok {
-			tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
-			if ok {
-				tc.FuncName = "s3.AppendObject"
-				tc.ResponseRecorder.LogErrBody = true
-			}
-
-			writeErrorResponse(r.Context(), w, getAPIError(ErrNotImplemented), r.URL)
-			return
-		}
-
-		tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
-		if ok {
-			tc.FuncName = "s3.ValidRequest"
-			tc.ResponseRecorder.LogErrBody = true
-		}
-
-		writeErrorResponse(r.Context(), w, APIError{
-			Code: "BadRequest",
-			Description: fmt.Sprintf("An unsupported API call for method: %s at '%s'",
-				r.Method, r.URL.Path),
-			HTTPStatusCode: http.StatusBadRequest,
-		}, r.URL)
 	}
 }
 
-// gets host name for current node
-func getHostName(r *http.Request) (hostName string) {
-	if globalIsDistErasure {
-		hostName = globalLocalNodeName
-	} else {
-		hostName = r.Host
+// readDocument buffers only bounded S3 control documents. Object bodies are
+// always streamed. Reading through EOF verifies any supplied payload digest.
+func readDocument(r *http.Request, limit int64) ([]byte, error) {
+	if r.ContentLength > limit {
+		return nil, ErrEntityTooLarge
 	}
-	return hostName
+	reader, err := payloadReader(r, r.ContentLength, !r.Form.Has(xhttp.UploadID))
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, ErrEntityTooLarge
+	}
+	if r.ContentLength >= 0 && int64(len(data)) != r.ContentLength {
+		return nil, ErrIncompleteBody
+	}
+	return data, nil
 }
 
-// Proxy any request to an endpoint.
-func proxyRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, ep ProxyEndpoint, returnErr bool) (success bool) {
-	success = true
-
-	// Make sure we remove any existing headers before
-	// proxying the request to another node.
-	for k := range w.Header() {
-		w.Header().Del(k)
+func payloadReader(r *http.Request, size int64, verifyChecksum bool) (*hash.Reader, error) {
+	digest, err := etag.FromContentMD5(r.Header)
+	if err != nil {
+		return nil, ErrInvalidDigest
 	}
-
-	f := handlers.NewForwarder(&handlers.Forwarder{
-		PassHost:     true,
-		RoundTripper: ep.Transport,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			success = false
-			if err != nil && !errors.Is(err, context.Canceled) {
-				proxyLogIf(GlobalContext, err)
-			}
-			if returnErr {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			}
-		},
-	})
-
-	r.URL.Scheme = "http"
-	if globalIsTLS {
-		r.URL.Scheme = "https"
+	var sha string
+	if !skipContentSha256Cksum(r) && !isRequestSignStreamingV4(r) && !isRequestSignStreamingTrailerV4(r) {
+		sha = getContentSha256Cksum(r, serviceS3)
+		if len(sha) != sha256.Size*2 {
+			return nil, ErrContentSHA256Mismatch
+		}
 	}
-
-	r.URL.Host = ep.Host
-	f.ServeHTTP(w, r)
-	return success
+	body := r.Body
+	if body == nil {
+		body = http.NoBody
+	}
+	reader, err := hash.NewReader(r.Context(), body, size, digest.String(), sha, size)
+	if err != nil {
+		return nil, err
+	}
+	if verifyChecksum {
+		if err := reader.AddChecksum(r); err != nil {
+			return nil, err
+		}
+	}
+	return reader, nil
 }

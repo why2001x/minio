@@ -18,16 +18,18 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"testing"
+
+	"github.com/minio/minio-go/v7/pkg/signer"
+	"github.com/minio/minio/internal/auth"
 )
 
-// Tests for 'func TestResourceListSorting(t *testing.T)'.
+var testAuth = authenticator{cred: auth.Credentials{AccessKey: "EXAMPLEKEY", SecretKey: "example-secret-for-tests"}}
+
 func TestResourceListSorting(t *testing.T) {
 	sortedResourceList := make([]string, len(resourceList))
 	copy(sortedResourceList, resourceList)
@@ -42,23 +44,11 @@ func TestResourceListSorting(t *testing.T) {
 
 // Tests presigned v2 signature.
 func TestDoesPresignedV2SignatureMatch(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	obj, fsDir, err := prepareFS(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(fsDir)
-	if err = newTestConfig(globalMinioDefaultRegion, obj); err != nil {
-		t.Fatal(err)
-	}
-
 	now := UTCNow()
 
 	var (
-		accessKey = globalActiveCred.AccessKey
-		secretKey = globalActiveCred.SecretKey
+		accessKey = testAuth.cred.AccessKey
+		secretKey = testAuth.cred.SecretKey
 	)
 	testCases := []struct {
 		queryParams map[string]string
@@ -143,18 +133,15 @@ func TestDoesPresignedV2SignatureMatch(t *testing.T) {
 			// Should be set since we are simulating a http server.
 			req.RequestURI = req.URL.RequestURI()
 			// Check if it matches!
-			errCode := doesPresignV2SignatureMatch(req)
+			errCode := testAuth.doesPresignV2SignatureMatch(req)
 			if errCode != testCase.expected {
 				t.Errorf("(%d) expected to get %s, instead got %s", i, niceError(testCase.expected), niceError(errCode))
 			}
 		} else {
-			err = preSignV2(req, accessKey, secretKey, now.Unix()+60)
-			if err != nil {
-				t.Fatalf("(%d) failed to preSignV2 http request, got %v", i, err)
-			}
+			req = signer.PreSignV2(*req, accessKey, secretKey, 60, false)
 			// Should be set since we are simulating a http server.
 			req.RequestURI = req.URL.RequestURI()
-			errCode := doesPresignV2SignatureMatch(req)
+			errCode := testAuth.doesPresignV2SignatureMatch(req)
 			if errCode != testCase.expected {
 				t.Errorf("(%d) expected to get success, instead got %s", i, niceError(errCode))
 			}
@@ -164,19 +151,7 @@ func TestDoesPresignedV2SignatureMatch(t *testing.T) {
 
 // TestValidateV2AuthHeader - Tests validate the logic of V2 Authorization header validator.
 func TestValidateV2AuthHeader(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	obj, fsDir, err := prepareFS(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(fsDir)
-	if err = newTestConfig(globalMinioDefaultRegion, obj); err != nil {
-		t.Fatal(err)
-	}
-
-	accessID := globalActiveCred.AccessKey
+	accessID := testAuth.cred.AccessKey
 	testCases := []struct {
 		authString    string
 		expectedError APIErrorCode
@@ -228,7 +203,7 @@ func TestValidateV2AuthHeader(t *testing.T) {
 				URL:    &url.URL{},
 			}
 			req.Header.Set("Authorization", testCase.authString)
-			_, actualErrCode := validateV2AuthHeader(req)
+			_, actualErrCode := testAuth.validateV2AuthHeader(req)
 
 			if testCase.expectedError != actualErrCode {
 				t.Errorf("Expected the error code to be %v, got %v.", testCase.expectedError, actualErrCode)
@@ -238,19 +213,7 @@ func TestValidateV2AuthHeader(t *testing.T) {
 }
 
 func TestDoesPolicySignatureV2Match(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	obj, fsDir, err := prepareFS(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(fsDir)
-	if err = newTestConfig(globalMinioDefaultRegion, obj); err != nil {
-		t.Fatal(err)
-	}
-
-	creds := globalActiveCred
+	creds := testAuth.cred
 	policy := "policy"
 	testCases := []struct {
 		accessKey string
@@ -267,7 +230,7 @@ func TestDoesPolicySignatureV2Match(t *testing.T) {
 		formValues.Set("Awsaccesskeyid", test.accessKey)
 		formValues.Set("Signature", test.signature)
 		formValues.Set("Policy", test.policy)
-		_, errCode := doesPolicySignatureV2Match(formValues)
+		_, errCode := testAuth.doesPolicySignatureV2Match(formValues)
 		if errCode != test.errCode {
 			t.Fatalf("(%d) expected to get %s, instead got %s", i+1, niceError(test.errCode), niceError(errCode))
 		}

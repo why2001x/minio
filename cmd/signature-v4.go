@@ -53,8 +53,7 @@ const (
 type serviceType string
 
 const (
-	serviceS3  serviceType = "s3"
-	serviceSTS serviceType = "sts"
+	serviceS3 serviceType = "s3"
 )
 
 // getCanonicalHeaders generate a list of request headers with their values
@@ -152,12 +151,12 @@ func getSignature(signingKey []byte, stringToSign string) string {
 }
 
 // Check to see if Policy is signed correctly.
-func doesPolicySignatureMatch(formValues http.Header) (auth.Credentials, APIErrorCode) {
+func (a *authenticator) doesPolicySignatureMatch(formValues http.Header) (auth.Credentials, APIErrorCode) {
 	// For SignV2 - Signature field will be valid
 	if _, ok := formValues[xhttp.AmzSignatureV2]; ok {
-		return doesPolicySignatureV2Match(formValues)
+		return a.doesPolicySignatureV2Match(formValues)
 	}
-	return doesPolicySignatureV4Match(formValues)
+	return a.doesPolicySignatureV4Match(formValues)
 }
 
 // compareSignatureV4 returns true if and only if both signatures
@@ -173,9 +172,9 @@ func compareSignatureV4(sig1, sig2 string) bool {
 //   - http://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html
 //
 // returns ErrNone if the signature matches.
-func doesPolicySignatureV4Match(formValues http.Header) (auth.Credentials, APIErrorCode) {
+func (a *authenticator) doesPolicySignatureV4Match(formValues http.Header) (auth.Credentials, APIErrorCode) {
 	// Server region.
-	region := globalSite.Region()
+	region := a.region
 
 	// Parse credential tag.
 	credHeader, s3Err := parseCredentialHeader("Credential="+formValues.Get(xhttp.AmzCredential), region, serviceS3)
@@ -184,7 +183,7 @@ func doesPolicySignatureV4Match(formValues http.Header) (auth.Credentials, APIEr
 	}
 
 	r := &http.Request{Header: formValues}
-	cred, _, s3Err := checkKeyValid(r, credHeader.accessKey)
+	cred, s3Err := a.checkKeyValid(r, credHeader.accessKey)
 	if s3Err != ErrNone {
 		return cred, s3Err
 	}
@@ -208,7 +207,7 @@ func doesPolicySignatureV4Match(formValues http.Header) (auth.Credentials, APIEr
 //   - http://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
 //
 // returns ErrNone if the signature matches.
-func doesPresignedSignatureMatch(hashedPayload string, r *http.Request, region string, stype serviceType) APIErrorCode {
+func (a *authenticator) doesPresignedSignatureMatch(hashedPayload string, r *http.Request, region string, stype serviceType) APIErrorCode {
 	// Copy request
 	req := *r
 
@@ -218,7 +217,7 @@ func doesPresignedSignatureMatch(hashedPayload string, r *http.Request, region s
 		return err
 	}
 
-	cred, _, s3Err := checkKeyValid(r, pSignValues.Credential.accessKey)
+	cred, s3Err := a.checkKeyValid(r, pSignValues.Credential.accessKey)
 	if s3Err != ErrNone {
 		return s3Err
 	}
@@ -254,11 +253,6 @@ func doesPresignedSignatureMatch(hashedPayload string, r *http.Request, region s
 	clntHashedPayload := req.Form.Get(xhttp.AmzContentSha256)
 	if clntHashedPayload != "" {
 		query.Set(xhttp.AmzContentSha256, hashedPayload)
-	}
-
-	token := req.Form.Get(xhttp.AmzSecurityToken)
-	if token != "" {
-		query.Set(xhttp.AmzSecurityToken, cred.SessionToken)
 	}
 
 	query.Set(xhttp.AmzAlgorithm, signV4Algorithm)
@@ -310,11 +304,6 @@ func doesPresignedSignatureMatch(hashedPayload string, r *http.Request, region s
 	if clntHashedPayload != "" && clntHashedPayload != query.Get(xhttp.AmzContentSha256) {
 		return ErrContentSHA256Mismatch
 	}
-	// Verify if security token is correct.
-	if token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(cred.SessionToken)) != 1 {
-		return ErrInvalidToken
-	}
-
 	// Verify finally if signature is same.
 
 	// Get canonical request.
@@ -344,7 +333,7 @@ func doesPresignedSignatureMatch(hashedPayload string, r *http.Request, region s
 //   - http://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-authenticating-requests.html
 //
 // returns ErrNone if signature matches.
-func doesSignatureMatch(hashedPayload string, r *http.Request, region string, stype serviceType) APIErrorCode {
+func (a *authenticator) doesSignatureMatch(hashedPayload string, r *http.Request, region string, stype serviceType) APIErrorCode {
 	// Copy request.
 	req := *r
 
@@ -363,7 +352,7 @@ func doesSignatureMatch(hashedPayload string, r *http.Request, region string, st
 		return errCode
 	}
 
-	cred, _, s3Err := checkKeyValid(r, signV4Values.Credential.accessKey)
+	cred, s3Err := a.checkKeyValid(r, signV4Values.Credential.accessKey)
 	if s3Err != ErrNone {
 		return s3Err
 	}

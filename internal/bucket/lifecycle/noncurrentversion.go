@@ -19,7 +19,6 @@ package lifecycle
 
 import (
 	"encoding/xml"
-	"time"
 )
 
 // NoncurrentVersionExpiration - an action for lifecycle configuration rule.
@@ -140,17 +139,4 @@ func (n NoncurrentVersionTransition) Validate() error {
 		return errXMLNotWellFormed
 	}
 	return nil
-}
-
-// NextDue returns upcoming NoncurrentVersionTransition date for obj if
-// applicable, returns false otherwise.
-func (n NoncurrentVersionTransition) NextDue(obj ObjectOpts) (time.Time, bool) {
-	if obj.IsLatest || n.StorageClass == "" {
-		return time.Time{}, false
-	}
-	// Days == 0 indicates immediate tiering, i.e object is eligible for tiering since it became noncurrent.
-	if n.NoncurrentDays == 0 {
-		return obj.SuccessorModTime, true
-	}
-	return ExpectedExpiryTime(obj.SuccessorModTime, int(n.NoncurrentDays)), true
 }

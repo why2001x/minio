@@ -71,10 +71,6 @@ var (
 	// base64-encoded string or not 256 bits long.
 	ErrInvalidCustomerKey = Errorf("The SSE-C client key is invalid")
 
-	// ErrSecretKeyMismatch indicates that the provided secret key (SSE-C client key / SSE-S3 KMS key)
-	// does not match the secret key used during encrypting the object.
-	ErrSecretKeyMismatch = Errorf("The secret key does not match the secret key used during upload")
-
 	// ErrCustomerKeyMD5Mismatch indicates that the SSE-C key MD5 does not match the
 	// computed MD5 sum. This means that the client provided either the wrong key for
 	// a certain MD5 checksum or the wrong MD5 for a certain key.
@@ -82,21 +78,7 @@ var (
 	// ErrIncompatibleEncryptionMethod indicates that both SSE-C headers and SSE-S3 headers were specified, and are incompatible
 	// The client needs to remove the SSE-S3 header or the SSE-C headers
 	ErrIncompatibleEncryptionMethod = Errorf("Server side encryption specified with both SSE-C and SSE-S3 headers")
-	// ErrIncompatibleEncryptionWithCompression indicates that both data compression and SSE-C not allowed at the same time
-	ErrIncompatibleEncryptionWithCompression = Errorf("Server side encryption specified with SSE-C with compression not allowed")
 
 	// ErrInvalidEncryptionKeyID returns error when KMS key id contains invalid characters
 	ErrInvalidEncryptionKeyID = Errorf("KMS KeyID contains unsupported characters")
 )
-
-var (
-	errMissingInternalIV            = Errorf("The object metadata is missing the internal encryption IV")
-	errMissingInternalSealAlgorithm = Errorf("The object metadata is missing the internal seal algorithm")
-
-	errInvalidInternalIV            = Errorf("The internal encryption IV is malformed")
-	errInvalidInternalSealAlgorithm = Errorf("The internal seal algorithm is invalid and not supported")
-)
-
-// errOutOfEntropy indicates that the a source of randomness (PRNG) wasn't able
-// to produce enough random data. This is fatal error and should cause a panic.
-var errOutOfEntropy = Errorf("Unable to read enough randomness from the system")

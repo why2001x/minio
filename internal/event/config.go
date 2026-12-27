@@ -20,7 +20,6 @@ package event
 import (
 	"encoding/xml"
 	"errors"
-	"io"
 	"reflect"
 	"strings"
 	"unicode/utf8"
@@ -120,23 +119,6 @@ func (ruleList FilterRuleList) isEmpty() bool {
 	return len(ruleList.Rules) == 0
 }
 
-// Pattern - returns pattern using prefix and suffix values.
-func (ruleList FilterRuleList) Pattern() string {
-	var prefix string
-	var suffix string
-
-	for _, rule := range ruleList.Rules {
-		switch rule.Name {
-		case "prefix":
-			prefix = rule.Value
-		case "suffix":
-			suffix = rule.Value
-		}
-	}
-
-	return NewPattern(prefix, suffix)
-}
-
 // S3Key - represents elements inside <S3Key>...</S3Key>
 type S3Key struct {
 	RuleList FilterRuleList `xml:"S3Key,omitempty" json:"S3Key"`
@@ -192,37 +174,6 @@ func (q *Queue) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	return nil
 }
 
-// Validate - checks whether queue has valid values or not.
-func (q Queue) Validate(region string, targetList *TargetList) error {
-	if q.ARN.region == "" {
-		if !targetList.Exists(q.ARN.TargetID) {
-			return &ErrARNNotFound{q.ARN}
-		}
-		return nil
-	}
-
-	if region != "" && q.ARN.region != region {
-		return &ErrUnknownRegion{q.ARN.region}
-	}
-
-	if !targetList.Exists(q.ARN.TargetID) {
-		return &ErrARNNotFound{q.ARN}
-	}
-
-	return nil
-}
-
-// SetRegion - sets region value to queue's ARN.
-func (q *Queue) SetRegion(region string) {
-	q.ARN.region = region
-}
-
-// ToRulesMap - converts Queue to RulesMap
-func (q Queue) ToRulesMap() RulesMap {
-	pattern := q.Filter.RuleList.Pattern()
-	return NewRulesMap(q.Events, pattern, q.ARN.TargetID)
-}
-
 // Unused.  Available for completion.
 type lambda struct {
 	ARN string `xml:"CloudFunction"`
@@ -274,53 +225,4 @@ func (conf *Config) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	*conf = Config(parsedConfig)
 
 	return nil
-}
-
-// Validate - checks whether config has valid values or not.
-func (conf Config) Validate(region string, targetList *TargetList) error {
-	for _, queue := range conf.QueueList {
-		if err := queue.Validate(region, targetList); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// SetRegion - sets region to all queue configuration.
-func (conf *Config) SetRegion(region string) {
-	for i := range conf.QueueList {
-		conf.QueueList[i].SetRegion(region)
-	}
-}
-
-// ToRulesMap - converts all queue configuration to RulesMap.
-func (conf *Config) ToRulesMap() RulesMap {
-	rulesMap := make(RulesMap)
-
-	for _, queue := range conf.QueueList {
-		rulesMap.Add(queue.ToRulesMap())
-	}
-
-	return rulesMap
-}
-
-// ParseConfig - parses data in reader to notification configuration.
-func ParseConfig(reader io.Reader, region string, targetList *TargetList) (*Config, error) {
-	var config Config
-
-	if err := xml.NewDecoder(reader).Decode(&config); err != nil {
-		return nil, err
-	}
-
-	if err := config.Validate(region, targetList); err != nil {
-		return nil, err
-	}
-
-	config.SetRegion(region)
-	// If xml namespace is empty, set a default value before returning.
-	if config.XMLNS == "" {
-		config.XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
-	}
-	return &config, nil
 }

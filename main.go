@@ -17,17 +17,36 @@
 
 package main // import "github.com/minio/minio"
 
-//go:generate go install tool
-
 import (
+	"flag"
+	"log"
+	"net/http"
 	"os"
+	"strings"
+	"time"
 
-	// MUST be first import.
-	_ "github.com/minio/minio/internal/init"
-
-	minio "github.com/minio/minio/cmd"
+	"github.com/minio/minio/cmd"
 )
 
 func main() {
-	minio.Main(os.Args)
+	addr := flag.String("address", "127.0.0.1:9000", "HTTP listen address")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatal("this S3 protocol build takes no storage paths or server commands")
+	}
+	opts := cmd.Options{
+		AccessKey: os.Getenv("MINIO_ROOT_USER"),
+		SecretKey: os.Getenv("MINIO_ROOT_PASSWORD"),
+		Region:    os.Getenv("MINIO_SITE_REGION"),
+	}
+	if domains := os.Getenv("MINIO_DOMAIN"); domains != "" {
+		opts.Domains = strings.Split(domains, ",")
+	}
+	handler, err := cmd.NewHandler(opts)
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+	log.Printf("S3 protocol only on %s. Storage calls return 501 NotImplemented.", *addr)
+	log.Fatal(srv.ListenAndServe())
 }

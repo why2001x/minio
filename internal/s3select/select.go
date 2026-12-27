@@ -33,8 +33,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 	gzip "github.com/klauspost/pgzip"
 	"github.com/minio/minio/internal/bpool"
-	"github.com/minio/minio/internal/config"
-	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/minio/internal/s3select/csv"
 	"github.com/minio/minio/internal/s3select/json"
 	"github.com/minio/minio/internal/s3select/parquet"
@@ -79,7 +77,7 @@ const (
 var parquetSupport bool
 
 func init() {
-	parquetSupport = env.Get("MINIO_API_SELECT_PARQUET", config.EnableOff) == config.EnableOn
+	parquetSupport = env.Get("MINIO_API_SELECT_PARQUET", "off") == "on"
 }
 
 var bufPool = bpool.Pool[*bytes.Buffer]{
@@ -93,7 +91,7 @@ var bufioWriterPool = bpool.Pool[*bufio.Writer]{
 	New: func() *bufio.Writer {
 		// io.Discard is just used to create the writer. Actual destination
 		// writer is set later by Reset() before using it.
-		return bufio.NewWriter(xioutil.Discard)
+		return bufio.NewWriter(io.Discard)
 	},
 }
 
@@ -471,7 +469,7 @@ func (s3Select *S3Select) marshal(buf *bytes.Buffer, record sql.Record) error {
 		// Use bufio Writer to prevent csv.Writer from allocating a new buffer.
 		bufioWriter := bufioWriterPool.Get()
 		defer func() {
-			bufioWriter.Reset(xioutil.Discard)
+			bufioWriter.Reset(io.Discard)
 			bufioWriterPool.Put(bufioWriter)
 		}()
 

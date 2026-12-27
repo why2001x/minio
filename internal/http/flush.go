@@ -21,7 +21,6 @@ import "net/http"
 
 // Flush the ResponseWriter.
 func Flush(w http.ResponseWriter) {
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
+	// Follow wrappers that expose Unwrap, including the response tracker.
+	_ = http.NewResponseController(w).Flush()
 }

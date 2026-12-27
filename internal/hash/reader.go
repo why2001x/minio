@@ -36,7 +36,7 @@ import (
 // of the read content as ETag. Optionally, it also computes
 // the SHA256 checksum of the content.
 //
-// If the reference values for the ETag and content SHA26
+// If the reference values for the ETag and content SHA256
 // are not empty then it will check whether the computed
 // match the reference values.
 type Reader struct {
@@ -54,39 +54,9 @@ type Reader struct {
 	// Client-provided content checksum
 	contentHash   Checksum
 	contentHasher hash.Hash
-	disableMD5    bool
-
-	// Server side computed checksum. In some cases, like CopyObject, a new checksum
-	// needs to be computed and saved on the destination object, but the client
-	// does not provide it. Not calculated if client-side contentHash is set.
-	ServerSideChecksumType   ChecksumType
-	ServerSideHasher         hash.Hash
-	ServerSideChecksumResult *Checksum
-
-	trailer http.Header
+	trailer       http.Header
 
 	sha256 hash.Hash
-}
-
-// Options are optional arguments to NewReaderWithOpts, Options
-// simply converts positional arguments to NewReader() into a
-// more flexible way to provide optional inputs. This is currently
-// used by the FanOut API call mostly to disable expensive md5sum
-// calculation repeatedly under hash.Reader.
-type Options struct {
-	MD5Hex     string
-	SHA256Hex  string
-	Size       int64
-	ActualSize int64
-	DisableMD5 bool
-	ForceMD5   []byte
-}
-
-// NewReaderWithOpts is like NewReader but takes `Options` as argument, allowing
-// callers to indicate if they want to disable md5sum checksum.
-func NewReaderWithOpts(ctx context.Context, src io.Reader, opts Options) (*Reader, error) {
-	// return hard limited reader
-	return newReader(ctx, src, opts.Size, opts.MD5Hex, opts.SHA256Hex, opts.ActualSize, opts.DisableMD5, opts.ForceMD5)
 }
 
 // NewReader returns a new Reader that wraps src and computes
@@ -102,13 +72,8 @@ func NewReaderWithOpts(ctx context.Context, src io.Reader, opts Options) (*Reade
 // NewReader may try merge the given size, MD5 and SHA256 values
 // into src - if src is a Reader - to avoid computing the same
 // checksums multiple times.
-// NewReader enforces S3 compatibility strictly by ensuring caller
-// does not send more content than specified size.
+// An early EOF and data beyond the declared length are both errors.
 func NewReader(ctx context.Context, src io.Reader, size int64, md5Hex, sha256Hex string, actualSize int64) (*Reader, error) {
-	return newReader(ctx, src, size, md5Hex, sha256Hex, actualSize, false, nil)
-}
-
-func newReader(ctx context.Context, src io.Reader, size int64, md5Hex, sha256Hex string, actualSize int64, disableMD5 bool, forceMD5 []byte) (*Reader, error) {
 	MD5, err := hex.DecodeString(md5Hex)
 	if err != nil {
 		return nil, BadDigest{ // TODO(aead): Return an error that indicates that an invalid ETag has been specified
@@ -146,8 +111,14 @@ func newReader(ctx context.Context, src io.Reader, size int64, md5Hex, sha256Hex
 			return nil, SizeMismatch{Want: r.size, Got: size}
 		}
 
-		r.checksum = MD5
-		r.contentSHA256 = SHA256
+		if len(MD5) != 0 && len(r.checksum) == 0 {
+			r.checksum = MD5
+			r.src = etag.NewReader(ctx, r.src, MD5)
+		}
+		if len(SHA256) != 0 && len(r.contentSHA256) == 0 {
+			r.contentSHA256 = SHA256
+			r.sha256 = sha256.New()
+		}
 		if r.size < 0 && size >= 0 {
 			r.src = etag.Wrap(ioutil.HardLimitReader(r.src, size), r.src)
 			r.size = size
@@ -159,21 +130,9 @@ func newReader(ctx context.Context, src io.Reader, size int64, md5Hex, sha256Hex
 	}
 
 	if size >= 0 {
-		r := ioutil.HardLimitReader(src, size)
-		if !disableMD5 {
-			if _, ok := src.(etag.Tagger); !ok {
-				src = etag.NewReader(ctx, r, MD5, forceMD5)
-			} else {
-				src = etag.Wrap(r, src)
-			}
-		} else {
-			src = r
-		}
-	} else if _, ok := src.(etag.Tagger); !ok {
-		if !disableMD5 {
-			src = etag.NewReader(ctx, src, MD5, forceMD5)
-		}
+		src = ioutil.HardLimitReader(src, size)
 	}
+	src = etag.NewReader(ctx, src, MD5)
 	var h hash.Hash
 	if len(SHA256) != 0 {
 		h = sha256.New()
@@ -185,7 +144,7 @@ func newReader(ctx context.Context, src io.Reader, size int64, md5Hex, sha256Hex
 		checksum:      MD5,
 		contentSHA256: SHA256,
 		sha256:        h,
-		disableMD5:    disableMD5,
+		expectedMax:   -1,
 	}, nil
 }
 
@@ -205,7 +164,7 @@ func (r *Reader) SetExpectedMax(expectedMax int64) {
 // AddChecksum will add checksum checks as specified in
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html
 // Returns ErrInvalidChecksum if a problem with the checksum is found.
-func (r *Reader) AddChecksum(req *http.Request, ignoreValue bool) error {
+func (r *Reader) AddChecksum(req *http.Request) error {
 	cs, err := GetContentChecksum(req.Header)
 	if err != nil {
 		return ErrInvalidChecksum
@@ -217,51 +176,11 @@ func (r *Reader) AddChecksum(req *http.Request, ignoreValue bool) error {
 	if cs.Type.Trailing() {
 		r.trailer = req.Trailer
 	}
-	return r.AddNonTrailingChecksum(cs, ignoreValue)
-}
-
-// AddChecksumNoTrailer will add checksum checks as specified in
-// https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html
-// Returns ErrInvalidChecksum if a problem with the checksum is found.
-func (r *Reader) AddChecksumNoTrailer(headers http.Header, ignoreValue bool) error {
-	cs, err := GetContentChecksum(headers)
-	if err != nil {
-		return ErrInvalidChecksum
-	}
-	if cs == nil {
-		return nil
-	}
-	r.contentHash = *cs
-	return r.AddNonTrailingChecksum(cs, ignoreValue)
-}
-
-// AddNonTrailingChecksum will add a checksum to the reader.
-// The checksum cannot be trailing.
-func (r *Reader) AddNonTrailingChecksum(cs *Checksum, ignoreValue bool) error {
-	if cs == nil {
-		return nil
-	}
-	r.contentHash = *cs
-	if ignoreValue {
-		// Do not validate, but allow for transfer
-		return nil
-	}
-
 	r.contentHasher = cs.Type.Hasher()
 	if r.contentHasher == nil {
 		return ErrInvalidChecksum
 	}
 	return nil
-}
-
-// AddServerSideChecksumHasher adds a new hasher for computing the server-side checksum.
-func (r *Reader) AddServerSideChecksumHasher(t ChecksumType) {
-	h := t.Hasher()
-	if h == nil {
-		return
-	}
-	r.ServerSideHasher = h
-	r.ServerSideChecksumType = t
 }
 
 func (r *Reader) Read(p []byte) (int, error) {
@@ -272,22 +191,17 @@ func (r *Reader) Read(p []byte) (int, error) {
 	}
 	if r.contentHasher != nil {
 		r.contentHasher.Write(p[:n])
-	} else if r.ServerSideHasher != nil {
-		r.ServerSideHasher.Write(p[:n])
 	}
-
+	if r.expectedMax >= 0 && r.bytesRead > r.expectedMax {
+		return 0, SizeTooLarge{Want: r.expectedMax, Got: r.bytesRead}
+	}
 	if err == io.EOF { // Verify content SHA256, if set.
-		if r.expectedMin > 0 {
-			if r.bytesRead < r.expectedMin {
-				return 0, SizeTooSmall{Want: r.expectedMin, Got: r.bytesRead}
-			}
+		if r.size >= 0 && r.size != r.bytesRead {
+			return n, SizeMismatch{Want: r.size, Got: r.bytesRead}
 		}
-		if r.expectedMax > 0 {
-			if r.bytesRead > r.expectedMax {
-				return 0, SizeTooLarge{Want: r.expectedMax, Got: r.bytesRead}
-			}
+		if r.bytesRead < r.expectedMin {
+			return n, SizeTooSmall{Want: r.expectedMin, Got: r.bytesRead}
 		}
-
 		if r.sha256 != nil {
 			if sum := r.sha256.Sum(nil); !bytes.Equal(r.contentSHA256, sum) {
 				return n, SHA256Mismatch{
@@ -312,9 +226,6 @@ func (r *Reader) Read(p []byte) (int, error) {
 				}
 				return n, err
 			}
-		} else if r.ServerSideHasher != nil {
-			sum := r.ServerSideHasher.Sum(nil)
-			r.ServerSideChecksumResult = NewChecksumWithType(r.ServerSideChecksumType, base64.StdEncoding.EncodeToString(sum))
 		}
 	}
 	if err != nil && err != io.EOF {
@@ -353,9 +264,6 @@ func (r *Reader) ETag() etag.ETag {
 // Calling MD5Current again after reading more data may
 // result in a different checksum.
 func (r *Reader) MD5Current() []byte {
-	if r.disableMD5 {
-		return r.checksum
-	}
 	return r.ETag()[:]
 }
 

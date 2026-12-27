@@ -19,32 +19,17 @@ package lock
 
 import (
 	"bytes"
-	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"net/http"
-	"net/textproto"
 	"strings"
 	"time"
 
-	"github.com/beevik/ntp"
 	"github.com/minio/minio/internal/amztime"
-	xhttp "github.com/minio/minio/internal/http"
-
-	"github.com/minio/minio/internal/logger"
-	"github.com/minio/pkg/v3/env"
 )
-
-const (
-	logSubsys = "locking"
-)
-
-func lockLogIf(ctx context.Context, err error) {
-	logger.LogIf(ctx, logSubsys, err)
-}
 
 // Enabled indicates object locking is enabled
 const Enabled = "Enabled"
@@ -134,39 +119,11 @@ var (
 	ErrMalformedXML = errors.New("the XML you provided was not well-formed or did not validate against our published schema")
 )
 
-const (
-	ntpServerEnv = "MINIO_NTP_SERVER"
-)
-
-var ntpServer = env.Get(ntpServerEnv, "")
-
-// UTCNowNTP - is similar in functionality to UTCNow()
-// but only used when we do not wish to rely on system
-// time.
-func UTCNowNTP() (time.Time, error) {
-	// ntp server is disabled
-	if ntpServer == "" {
-		return time.Now().UTC(), nil
-	}
-	return ntp.Time(ntpServer)
-}
-
 // Retention - bucket level retention configuration.
 type Retention struct {
 	Mode        RetMode
 	Validity    time.Duration
 	LockEnabled bool
-}
-
-// Retain - check whether given date is retainable by validity time.
-func (r Retention) Retain(created time.Time) bool {
-	t, err := UTCNowNTP()
-	if err != nil {
-		lockLogIf(context.Background(), err)
-		// Retain
-		return true
-	}
-	return created.Add(r.Validity).After(t)
 }
 
 // DefaultRetention - default retention configuration.
@@ -280,32 +237,6 @@ func (config *Config) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error
 	return nil
 }
 
-// ToRetention - convert to Retention type.
-func (config *Config) ToRetention() Retention {
-	r := Retention{
-		LockEnabled: config.ObjectLockEnabled == Enabled,
-	}
-	if config.Rule != nil {
-		r.Mode = config.Rule.DefaultRetention.Mode
-
-		t, err := UTCNowNTP()
-		if err != nil {
-			lockLogIf(context.Background(), err)
-			// Do not change any configuration
-			// upon NTP failure.
-			return r
-		}
-
-		if config.Rule.DefaultRetention.Days != nil {
-			r.Validity = t.AddDate(0, 0, int(*config.Rule.DefaultRetention.Days)).Sub(t)
-		} else {
-			r.Validity = t.AddDate(int(*config.Rule.DefaultRetention.Years), 0, 0).Sub(t)
-		}
-	}
-
-	return r
-}
-
 // Maximum 4KiB size per object lock config.
 const maxObjectLockConfigSize = 1 << 12
 
@@ -394,12 +325,7 @@ func ParseObjectRetention(reader io.Reader) (*ObjectRetention, error) {
 		return &ret, ErrMalformedXML
 	}
 
-	t, err := UTCNowNTP()
-	if err != nil {
-		lockLogIf(context.Background(), err)
-		return &ret, ErrPastObjectLockRetainDate
-	}
-
+	t := time.Now().UTC()
 	if !ret.RetainUntilDate.IsZero() && ret.RetainUntilDate.Before(t) {
 		return &ret, ErrPastObjectLockRetainDate
 	}
@@ -455,15 +381,8 @@ func ParseObjectLockRetentionHeaders(h http.Header) (rmode RetMode, r RetentionD
 	if err != nil {
 		return rmode, r, ErrInvalidRetentionDate
 	}
-	_, replReq := h[textproto.CanonicalMIMEHeaderKey(xhttp.MinIOSourceReplicationRequest)]
-
-	t, err := UTCNowNTP()
-	if err != nil {
-		lockLogIf(context.Background(), err)
-		return rmode, r, ErrPastObjectLockRetainDate
-	}
-
-	if retDate.Before(t) && !replReq {
+	t := time.Now().UTC()
+	if retDate.Before(t) {
 		return rmode, r, ErrPastObjectLockRetainDate
 	}
 

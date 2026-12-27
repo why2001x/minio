@@ -19,32 +19,16 @@ package cmd
 
 import (
 	"bytes"
-	"context"
 	"encoding/xml"
 	"io"
 	"net/http"
 	"net/textproto"
-	"os"
 	"reflect"
 	"testing"
-
-	"github.com/minio/minio/internal/config"
 )
 
 // Tests validate bucket LocationConstraint.
 func TestIsValidLocationConstraint(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	obj, fsDir, err := prepareFS(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(fsDir)
-	if err = newTestConfig(globalMinioDefaultRegion, obj); err != nil {
-		t.Fatal(err)
-	}
-
 	// Corrupted XML
 	malformedReq := &http.Request{
 		Body:          io.NopCloser(bytes.NewReader([]byte("<>"))),
@@ -87,8 +71,8 @@ func TestIsValidLocationConstraint(t *testing.T) {
 	}
 
 	for i, testCase := range testCases {
-		config.SetRegion(globalServerConfig, testCase.serverConfigRegion)
-		_, actualCode := parseLocationConstraint(testCase.request)
+
+		_, actualCode := parseLocationConstraint(testCase.request, testCase.serverConfigRegion)
 		if testCase.expectedCode != actualCode {
 			t.Errorf("Test %d: Expected the APIErrCode to be %d, but instead found %d", i+1, testCase.expectedCode, actualCode)
 		}

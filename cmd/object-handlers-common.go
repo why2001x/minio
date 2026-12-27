@@ -19,7 +19,6 @@ package cmd
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -27,8 +26,6 @@ import (
 	"time"
 
 	"github.com/minio/minio/internal/amztime"
-	"github.com/minio/minio/internal/bucket/lifecycle"
-	"github.com/minio/minio/internal/event"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 )
@@ -54,7 +51,7 @@ func checkCopyObjectPartPreconditions(ctx context.Context, w http.ResponseWriter
 //	x-amz-copy-source-if-match
 //	x-amz-copy-source-if-none-match
 func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Request, objInfo ObjectInfo) bool {
-	// Return false for methods other than GET and HEAD.
+	// Copy requests use PUT.
 	if r.Method != http.MethodPut {
 		return false
 	}
@@ -132,23 +129,12 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 	return false
 }
 
-// Validates the preconditions. Returns true if PUT operation should not proceed.
-// Preconditions supported are:
-//
-//	x-minio-source-mtime
-//	x-minio-source-etag
-func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.Request, objInfo ObjectInfo, opts ObjectOptions) bool {
-	// Return false for methods other than PUT.
+// checkPreconditionsPUT applies If-Match and If-None-Match to a write.
+// The storage hook must also check these when committing the change.
+func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.Request, objInfo ObjectInfo) bool {
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
 		return false
 	}
-	// If the object doesn't have a modtime (IsZero), or the modtime
-	// is obviously garbage (Unix time == 0), then ignore modtimes
-	// and don't process the If-Modified-Since header.
-	if objInfo.ModTime.IsZero() || objInfo.ModTime.Equal(time.Unix(0, 0)) {
-		return false
-	}
-
 	// If top level is a delete marker proceed to upload.
 	if objInfo.DeleteMarker {
 		return false
@@ -191,14 +177,6 @@ func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.R
 		}
 	}
 
-	etagMatch := opts.PreserveETag != "" && isETagEqual(objInfo.ETag, opts.PreserveETag)
-	vidMatch := opts.VersionID != "" && opts.VersionID == objInfo.VersionID
-	if etagMatch && vidMatch {
-		writeHeaders()
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
-		return true
-	}
-
 	// Object content should be persisted.
 	return false
 }
@@ -216,7 +194,7 @@ func writeHeadersPrecondition(w http.ResponseWriter, objInfo ObjectInfo) {
 	}
 
 	if objInfo.VersionID != "" {
-		w.Header()[xhttp.AmzVersionID] = []string{objInfo.VersionID}
+		w.Header().Set(xhttp.AmzVersionID, objInfo.VersionID)
 	}
 
 	if !objInfo.Expires.IsZero() {
@@ -251,7 +229,7 @@ func checkPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	if opts.PartNumber > 1 {
 		partFound := false
 		for _, pi := range objInfo.Parts {
-			if pi.Number == opts.PartNumber {
+			if pi.PartNumber == opts.PartNumber {
 				partFound = true
 				break
 			}
@@ -352,7 +330,7 @@ func isETagEqual(left, right string) bool {
 // setPutObjHeaders sets all the necessary headers returned back
 // upon a success Put/Copy/CompleteMultipart/Delete requests
 // to activate delete only headers set delete as true
-func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, del bool, h http.Header) {
+func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, del bool) {
 	// We must not use the http.Header().Set method here because some (broken)
 	// clients expect the ETag header key to be literally "ETag" - not "Etag" (case-sensitive).
 	// Therefore, we have to set the ETag directly as map entry.
@@ -362,67 +340,14 @@ func setPutObjHeaders(w http.ResponseWriter, objInfo ObjectInfo, del bool, h htt
 
 	// Set the relevant version ID as part of the response header.
 	if objInfo.VersionID != "" && objInfo.VersionID != nullVersionID {
-		w.Header()[xhttp.AmzVersionID] = []string{objInfo.VersionID}
+		w.Header().Set(xhttp.AmzVersionID, objInfo.VersionID)
 		// If version is a deleted marker, set this header as well
 		if objInfo.DeleteMarker && del { // only returned during delete object
-			w.Header()[xhttp.AmzDeleteMarker] = []string{strconv.FormatBool(objInfo.DeleteMarker)}
+			w.Header().Set(xhttp.AmzDeleteMarker, strconv.FormatBool(objInfo.DeleteMarker))
 		}
 	}
 
-	if objInfo.Bucket != "" && objInfo.Name != "" {
-		if lc, err := globalLifecycleSys.Get(objInfo.Bucket); err == nil && !del {
-			lc.SetPredictionHeaders(w, objInfo.ToLifecycleOpts())
-		}
-	}
-	cs, _ := objInfo.decryptChecksums(0, h)
-	hash.AddChecksumHeader(w, cs)
-}
-
-func deleteObjectVersions(ctx context.Context, o ObjectLayer, bucket string, toDel []ObjectToDelete, lcEvent []lifecycle.Event) {
-	for remaining := toDel; len(remaining) > 0; toDel = remaining {
-		if len(toDel) > maxDeleteList {
-			remaining = toDel[maxDeleteList:]
-			toDel = toDel[:maxDeleteList]
-		} else {
-			remaining = nil
-		}
-		vc, _ := globalBucketVersioningSys.Get(bucket)
-		deletedObjs, errs := o.DeleteObjects(ctx, bucket, toDel, ObjectOptions{
-			PrefixEnabledFn:  vc.PrefixEnabled,
-			VersionSuspended: vc.Suspended(),
-		})
-
-		for i, dobj := range deletedObjs {
-			oi := ObjectInfo{
-				Bucket:    bucket,
-				Name:      dobj.ObjectName,
-				VersionID: dobj.VersionID,
-			}
-			traceFn := globalLifecycleSys.trace(oi)
-			tags := newLifecycleAuditEvent(lcEventSrc_Scanner, lcEvent[i]).Tags()
-
-			// Send audit for the lifecycle delete operation
-			auditLogLifecycle(
-				ctx,
-				oi,
-				ILMExpiry, tags, traceFn)
-
-			evArgs := eventArgs{
-				EventName:  event.ObjectRemovedDelete,
-				BucketName: bucket,
-				Object: ObjectInfo{
-					Name:      dobj.ObjectName,
-					VersionID: dobj.VersionID,
-				},
-				UserAgent: "Internal: [ILM-Expiry]",
-				Host:      globalLocalNodeName,
-			}
-			if errs[i] != nil {
-				evArgs.RespElements = map[string]string{
-					"error": fmt.Sprintf("failed to delete %s(%s), with error %v", dobj.ObjectName, dobj.VersionID, errs[i]),
-				}
-			}
-			sendEvent(evArgs)
-		}
+	if !del {
+		hash.AddChecksumHeader(w, objInfo.Checksums)
 	}
 }

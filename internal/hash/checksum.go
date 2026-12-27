@@ -19,10 +19,8 @@ package hash
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha1"
 	"encoding/base64"
-	"encoding/binary"
 	"fmt"
 	"hash"
 	"hash/crc32"
@@ -33,18 +31,7 @@ import (
 
 	"github.com/minio/minio/internal/hash/sha256"
 	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/logger"
 )
-
-func hashLogIf(ctx context.Context, err error) {
-	logger.LogIf(ctx, "hash", err)
-}
-
-// MinIOMultipartChecksum is as metadata on multipart uploads to indicate checksum type.
-const MinIOMultipartChecksum = "x-minio-multipart-checksum"
-
-// MinIOMultipartChecksumType is as metadata on multipart uploads to indicate checksum type.
-const MinIOMultipartChecksumType = "x-minio-multipart-checksum-type"
 
 // ChecksumType contains information about the checksum type.
 type ChecksumType uint32
@@ -315,112 +302,6 @@ func NewChecksumFromData(t ChecksumType, data []byte) *Checksum {
 	return &c
 }
 
-// ReadCheckSums will read checksums from b and return them.
-// Returns whether this is (part of) a multipart checksum.
-func ReadCheckSums(b []byte, part int) (cs map[string]string, isMP bool) {
-	res := make(map[string]string, 1)
-	for len(b) > 0 {
-		t, n := binary.Uvarint(b)
-		if n < 0 {
-			break
-		}
-		b = b[n:]
-
-		typ := ChecksumType(t)
-		length := typ.RawByteLen()
-		if length == 0 || len(b) < length {
-			break
-		}
-
-		cs := base64.StdEncoding.EncodeToString(b[:length])
-		b = b[length:]
-		if typ.Is(ChecksumMultipart) {
-			isMP = true
-			t, n := binary.Uvarint(b)
-			if n < 0 {
-				break
-			}
-			if !typ.FullObjectRequested() {
-				cs = fmt.Sprintf("%s-%d", cs, t)
-			}
-			b = b[n:]
-			if part > 0 {
-				cs = ""
-			}
-			if typ.Is(ChecksumIncludesMultipart) {
-				wantLen := int(t) * length
-				if len(b) < wantLen {
-					break
-				}
-				// Read part checksum
-				if part > 0 && uint64(part) <= t {
-					offset := (part - 1) * length
-					partCs := b[offset:]
-					cs = base64.StdEncoding.EncodeToString(partCs[:length])
-				}
-				b = b[wantLen:]
-			}
-		} else if part > 1 {
-			// For non-multipart, checksum is part 1.
-			cs = ""
-		}
-		if cs != "" {
-			res[typ.String()] = cs
-			if ckType := typ.ObjType(); ckType != "" {
-				res[xhttp.AmzChecksumType] = ckType
-			}
-		}
-	}
-	if len(res) == 0 {
-		res = nil
-	}
-	return res, isMP
-}
-
-// ReadPartCheckSums will read all part checksums from b and return them.
-func ReadPartCheckSums(b []byte) (res []map[string]string) {
-	for len(b) > 0 {
-		t, n := binary.Uvarint(b)
-		if n <= 0 {
-			break
-		}
-		b = b[n:]
-
-		typ := ChecksumType(t)
-		length := typ.RawByteLen()
-		if length == 0 || len(b) < length {
-			break
-		}
-		// Skip main checksum
-		b = b[length:]
-		parts, n := binary.Uvarint(b)
-		if n <= 0 {
-			break
-		}
-		if !typ.Is(ChecksumIncludesMultipart) {
-			continue
-		}
-
-		if len(res) == 0 {
-			res = make([]map[string]string, parts)
-		}
-		b = b[n:]
-		for part := 0; part < int(parts); part++ {
-			if len(b) < length {
-				break
-			}
-			// Read part checksum
-			cs := base64.StdEncoding.EncodeToString(b[:length])
-			b = b[length:]
-			if res[part] == nil {
-				res[part] = make(map[string]string, 1)
-			}
-			res[part][typ.String()] = cs
-		}
-	}
-	return res
-}
-
 // NewChecksumWithType is similar to NewChecksumString but expects input algo of ChecksumType.
 func NewChecksumWithType(alg ChecksumType, value string) *Checksum {
 	if !alg.IsSet() {
@@ -454,109 +335,6 @@ func NewChecksumWithType(alg ChecksumType, value string) *Checksum {
 // NewChecksumString returns a new checksum from specified algorithm and base64 encoded value.
 func NewChecksumString(alg, value string) *Checksum {
 	return NewChecksumWithType(NewChecksumType(alg, ""), value)
-}
-
-// AppendTo will append the checksum to b.
-// 'parts' is used when checksum has ChecksumMultipart set.
-// ReadCheckSums reads the values back.
-func (c *Checksum) AppendTo(b []byte, parts []byte) []byte {
-	if c == nil {
-		return nil
-	}
-	var tmp [binary.MaxVarintLen32]byte
-	n := binary.PutUvarint(tmp[:], uint64(c.Type))
-	crc := c.Raw
-	if c.Type.Trailing() {
-		// When we serialize we don't care if it was trailing.
-		c.Type ^= ChecksumTrailing
-	}
-	if len(crc) != c.Type.RawByteLen() {
-		return b
-	}
-	b = append(b, tmp[:n]...)
-	b = append(b, crc...)
-	if c.Type.Is(ChecksumMultipart) {
-		var checksums int
-		if c.WantParts > 0 && !c.Type.Is(ChecksumIncludesMultipart) {
-			checksums = c.WantParts
-		}
-		// Ensure we don't divide by 0:
-		if c.Type.RawByteLen() == 0 || len(parts)%c.Type.RawByteLen() != 0 {
-			hashLogIf(context.Background(), fmt.Errorf("internal error: Unexpected checksum length: %d, each checksum %d", len(parts), c.Type.RawByteLen()))
-			checksums = 0
-			parts = nil
-		} else if len(parts) > 0 {
-			checksums = len(parts) / c.Type.RawByteLen()
-		}
-		if !c.Type.Is(ChecksumIncludesMultipart) {
-			parts = nil
-		}
-		n := binary.PutUvarint(tmp[:], uint64(checksums))
-		b = append(b, tmp[:n]...)
-		if len(parts) > 0 {
-			b = append(b, parts...)
-		}
-	}
-	return b
-}
-
-// ChecksumFromBytes reconstructs a Checksum struct from the serialized bytes created in AppendTo()
-// Returns nil if the bytes are invalid or empty.
-// AppendTo() can append a serialized Checksum to another already-serialized Checksum,
-// however, in practice, we only use one at a time.
-// ChecksumFromBytes only returns the first one and no part checksums.
-func ChecksumFromBytes(b []byte) *Checksum {
-	if len(b) == 0 {
-		return nil
-	}
-
-	// Read checksum type
-	t, n := binary.Uvarint(b)
-	if n <= 0 {
-		return nil
-	}
-	b = b[n:]
-
-	typ := ChecksumType(t)
-	length := typ.RawByteLen()
-	if length == 0 || len(b) < length {
-		return nil
-	}
-
-	// Read raw checksum bytes
-	raw := make([]byte, length)
-	copy(raw, b[:length])
-	b = b[length:]
-
-	c := &Checksum{
-		Type:    typ,
-		Raw:     raw,
-		Encoded: base64.StdEncoding.EncodeToString(raw),
-	}
-
-	// Handle multipart checksums
-	if typ.Is(ChecksumMultipart) {
-		parts, n := binary.Uvarint(b)
-		if n <= 0 {
-			return nil
-		}
-		b = b[n:]
-
-		c.WantParts = int(parts)
-
-		if typ.Is(ChecksumIncludesMultipart) {
-			wantLen := int(parts) * length
-			if len(b) < wantLen {
-				return nil
-			}
-		}
-	}
-
-	if !c.Valid() {
-		return nil
-	}
-
-	return c
 }
 
 // Valid returns whether checksum is valid.

@@ -24,18 +24,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/minio/minio/internal/amztime"
-	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/handlers"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/logger"
-	"github.com/minio/pkg/v3/policy"
 	xxml "github.com/minio/xxml"
 )
 
@@ -274,87 +270,6 @@ func (o ObjectVersion) MarshalXML(e *xxml.Encoder, start xxml.StartElement) erro
 	return e.EncodeElement(objectVersionWrapper(o), start)
 }
 
-// DeleteMarkerVersion container for delete marker metadata
-type DeleteMarkerVersion struct {
-	Key          string
-	LastModified string // time string of format "2006-01-02T15:04:05.000Z"
-
-	// Owner of the object.
-	Owner Owner
-
-	IsLatest  bool
-	VersionID string `xml:"VersionId"`
-}
-
-// Metadata metadata items implemented to ensure XML marshaling works.
-type Metadata struct {
-	Items []struct {
-		Key   string
-		Value string
-	}
-}
-
-// Set add items, duplicate items get replaced.
-func (s *Metadata) Set(k, v string) {
-	for i, item := range s.Items {
-		if item.Key == k {
-			s.Items[i] = struct {
-				Key   string
-				Value string
-			}{
-				Key:   k,
-				Value: v,
-			}
-			return
-		}
-	}
-	s.Items = append(s.Items, struct {
-		Key   string
-		Value string
-	}{
-		Key:   k,
-		Value: v,
-	})
-}
-
-type xmlKeyEntry struct {
-	XMLName xxml.Name
-	Value   string `xml:",chardata"`
-}
-
-// MarshalXML - StringMap marshals into XML.
-func (s *Metadata) MarshalXML(e *xxml.Encoder, start xxml.StartElement) error {
-	if s == nil {
-		return nil
-	}
-
-	if len(s.Items) == 0 {
-		return nil
-	}
-
-	if err := e.EncodeToken(start); err != nil {
-		return err
-	}
-
-	for _, item := range s.Items {
-		if err := e.Encode(xmlKeyEntry{
-			XMLName: xxml.Name{Local: item.Key},
-			Value:   item.Value,
-		}); err != nil {
-			return err
-		}
-	}
-
-	return e.EncodeToken(start.End())
-}
-
-// ObjectInternalInfo contains some internal information about a given
-// object, it will printed in listing calls with enabled metadata.
-type ObjectInternalInfo struct {
-	K int // Data blocks
-	M int // Parity blocks
-}
-
 // Object container for object metadata
 type Object struct {
 	Key          string
@@ -367,12 +282,6 @@ type Object struct {
 
 	// The class of storage used to store the object.
 	StorageClass string
-
-	// UserMetadata user-defined metadata
-	UserMetadata *Metadata `xml:"UserMetadata,omitempty"`
-	UserTags     string    `xml:"UserTags,omitempty"`
-
-	Internal *ObjectInternalInfo `xml:"Internal,omitempty"`
 }
 
 // CopyObjectResponse container returns ETag and LastModified of the successfully copied object
@@ -444,6 +353,7 @@ type DeleteObjectsResponse struct {
 
 // PostResponse container for POST object request when success_action_status is set to 201
 type PostResponse struct {
+	XMLName  xml.Name `xml:"http://s3.amazonaws.com/doc/2006-03-01/ PostResponse"`
 	Bucket   string
 	Key      string
 	ETag     string
@@ -462,21 +372,21 @@ func getURLScheme(tls bool) string {
 func getObjectLocation(r *http.Request, domains []string, bucket, object string) string {
 	// unit tests do not have host set.
 	if r.Host == "" {
-		return path.Clean(r.URL.Path)
+		return r.URL.EscapedPath()
 	}
 	proto := handlers.GetSourceScheme(r)
 	if proto == "" {
-		proto = getURLScheme(globalIsTLS)
+		proto = getURLScheme(r.TLS != nil)
 	}
 	u := &url.URL{
 		Host:   r.Host,
-		Path:   path.Join(SlashSeparator, bucket, object),
+		Path:   "/" + bucket + "/" + object,
 		Scheme: proto,
 	}
 	// If domain is set then we need to use bucket DNS style.
 	for _, domain := range domains {
-		if strings.HasPrefix(r.Host, bucket+"."+domain) {
-			u.Path = path.Join(SlashSeparator, object)
+		if strings.EqualFold(requestHostname(r), bucket+"."+domain) {
+			u.Path = "/" + object
 			break
 		}
 	}
@@ -506,48 +416,8 @@ func generateListBucketsResponse(buckets []BucketInfo) ListBucketsResponse {
 	return data
 }
 
-func cleanReservedKeys(metadata map[string]string) map[string]string {
-	m := cloneMSS(metadata)
-
-	switch kind, _ := crypto.IsEncrypted(metadata); kind {
-	case crypto.S3:
-		m[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionAES
-	case crypto.S3KMS:
-		m[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionKMS
-		m[xhttp.AmzServerSideEncryptionKmsID] = kmsKeyIDFromMetadata(metadata)
-		if kmsCtx, ok := metadata[crypto.MetaContext]; ok {
-			m[xhttp.AmzServerSideEncryptionKmsContext] = kmsCtx
-		}
-	case crypto.SSEC:
-		m[xhttp.AmzServerSideEncryptionCustomerAlgorithm] = xhttp.AmzEncryptionAES
-	}
-
-	var toRemove []string
-	for k := range cleanMinioInternalMetadataKeys(m) {
-		if stringsHasPrefixFold(k, ReservedMetadataPrefixLower) {
-			// Do not need to send any internal metadata
-			// values to client.
-			toRemove = append(toRemove, k)
-			continue
-		}
-
-		// https://github.com/google/security-research/security/advisories/GHSA-76wf-9vgp-pj7w
-		if equals(k, xhttp.AmzMetaUnencryptedContentLength, xhttp.AmzMetaUnencryptedContentMD5) {
-			toRemove = append(toRemove, k)
-			continue
-		}
-	}
-
-	for _, k := range toRemove {
-		delete(m, k)
-		delete(m, strings.ToLower(k))
-	}
-
-	return m
-}
-
 // generates an ListBucketVersions response for the said bucket with other enumerated options.
-func generateListVersionsResponse(ctx context.Context, bucket, prefix, marker, versionIDMarker, delimiter, encodingType string, maxKeys int, resp ListObjectVersionsInfo, metadata metaCheckFn) ListVersionsResponse {
+func generateListVersionsResponse(bucket, prefix, marker, versionIDMarker, delimiter, encodingType string, maxKeys int, resp ListObjectVersionsInfo) ListVersionsResponse {
 	versions := make([]ObjectVersion, 0, len(resp.Objects))
 
 	owner := &Owner{
@@ -555,18 +425,9 @@ func generateListVersionsResponse(ctx context.Context, bucket, prefix, marker, v
 		DisplayName: "minio",
 	}
 	data := ListVersionsResponse{}
-	var lastObjMetaName string
-	var tagErr, metaErr APIErrorCode = -1, -1
-
 	for _, object := range resp.Objects {
 		if object.Name == "" {
 			continue
-		}
-		// Cache checks for the same object
-		if metadata != nil && lastObjMetaName != object.Name {
-			tagErr = metadata(object.Name, policy.GetObjectTaggingAction)
-			metaErr = metadata(object.Name, policy.GetObjectAction)
-			lastObjMetaName = object.Name
 		}
 		content := ObjectVersion{}
 		content.Key = s3EncodeName(object.Name, encodingType)
@@ -576,30 +437,9 @@ func generateListVersionsResponse(ctx context.Context, bucket, prefix, marker, v
 		}
 		content.Size = object.Size
 		if object.StorageClass != "" {
-			content.StorageClass = filterStorageClass(ctx, object.StorageClass)
+			content.StorageClass = object.StorageClass
 		} else {
 			content.StorageClass = globalMinioDefaultStorageClass
-		}
-		if tagErr == ErrNone {
-			content.UserTags = object.UserTags
-		}
-		if metaErr == ErrNone {
-			content.UserMetadata = &Metadata{}
-			switch kind, _ := crypto.IsEncrypted(object.UserDefined); kind {
-			case crypto.S3:
-				content.UserMetadata.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
-			case crypto.S3KMS:
-				content.UserMetadata.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
-			case crypto.SSEC:
-				content.UserMetadata.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
-			}
-			for k, v := range cleanReservedKeys(object.UserDefined) {
-				content.UserMetadata.Set(k, v)
-			}
-			content.Internal = &ObjectInternalInfo{
-				K: object.DataBlocks,
-				M: object.ParityBlocks,
-			}
 		}
 		content.Owner = owner
 		content.VersionID = object.VersionID
@@ -635,7 +475,7 @@ func generateListVersionsResponse(ctx context.Context, bucket, prefix, marker, v
 }
 
 // generates an ListObjectsV1 response for the said bucket with other enumerated options.
-func generateListObjectsV1Response(ctx context.Context, bucket, prefix, marker, delimiter, encodingType string, maxKeys int, resp ListObjectsInfo) ListObjectsResponse {
+func generateListObjectsV1Response(bucket, prefix, marker, delimiter, encodingType string, maxKeys int, resp ListObjectsInfo) ListObjectsResponse {
 	contents := make([]Object, 0, len(resp.Objects))
 	owner := &Owner{
 		ID:          globalMinioDefaultOwnerID,
@@ -655,7 +495,7 @@ func generateListObjectsV1Response(ctx context.Context, bucket, prefix, marker, 
 		}
 		content.Size = object.Size
 		if object.StorageClass != "" {
-			content.StorageClass = filterStorageClass(ctx, object.StorageClass)
+			content.StorageClass = object.StorageClass
 		} else {
 			content.StorageClass = globalMinioDefaultStorageClass
 		}
@@ -684,7 +524,7 @@ func generateListObjectsV1Response(ctx context.Context, bucket, prefix, marker, 
 }
 
 // generates an ListObjectsV2 response for the said bucket with other enumerated options.
-func generateListObjectsV2Response(ctx context.Context, bucket, prefix, token, nextToken, startAfter, delimiter, encodingType string, fetchOwner, isTruncated bool, maxKeys int, objects []ObjectInfo, prefixes []string, metadata metaCheckFn) ListObjectsV2Response {
+func generateListObjectsV2Response(bucket, prefix, token, nextToken, startAfter, delimiter, encodingType string, fetchOwner, isTruncated bool, maxKeys int, objects []ObjectInfo, prefixes []string) ListObjectsV2Response {
 	contents := make([]Object, 0, len(objects))
 	var owner *Owner
 	if fetchOwner {
@@ -708,34 +548,11 @@ func generateListObjectsV2Response(ctx context.Context, bucket, prefix, token, n
 		}
 		content.Size = object.Size
 		if object.StorageClass != "" {
-			content.StorageClass = filterStorageClass(ctx, object.StorageClass)
+			content.StorageClass = object.StorageClass
 		} else {
 			content.StorageClass = globalMinioDefaultStorageClass
 		}
 		content.Owner = owner
-		if metadata != nil {
-			if metadata(object.Name, policy.GetObjectTaggingAction) == ErrNone {
-				content.UserTags = object.UserTags
-			}
-			if metadata(object.Name, policy.GetObjectAction) == ErrNone {
-				content.UserMetadata = &Metadata{}
-				switch kind, _ := crypto.IsEncrypted(object.UserDefined); kind {
-				case crypto.S3:
-					content.UserMetadata.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
-				case crypto.S3KMS:
-					content.UserMetadata.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
-				case crypto.SSEC:
-					content.UserMetadata.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
-				}
-				for k, v := range cleanReservedKeys(object.UserDefined) {
-					content.UserMetadata.Set(k, v)
-				}
-				content.Internal = &ObjectInternalInfo{
-					K: object.DataBlocks,
-					M: object.ParityBlocks,
-				}
-			}
-		}
 		contents = append(contents, content)
 	}
 	data.Name = bucket
@@ -760,8 +577,6 @@ func generateListObjectsV2Response(ctx context.Context, bucket, prefix, token, n
 	data.KeyCount = len(data.Contents) + len(data.CommonPrefixes)
 	return data
 }
-
-type metaCheckFn = func(name string, action policy.Action) (s3Err APIErrorCode)
 
 // generates CopyObjectResponse from etag and lastModified time.
 func generateCopyObjectResponse(etag string, lastModified time.Time) CopyObjectResponse {
@@ -789,8 +604,8 @@ func generateInitiateMultipartUploadResponse(bucket, key, uploadID string) Initi
 }
 
 // generates CompleteMultipartUploadResponse for given bucket, key, location and ETag.
-func generateCompleteMultipartUploadResponse(bucket, key, location string, oi ObjectInfo, h http.Header) CompleteMultipartUploadResponse {
-	cs, _ := oi.decryptChecksums(0, h)
+func generateCompleteMultipartUploadResponse(bucket, key, location string, oi ObjectInfo) CompleteMultipartUploadResponse {
+	cs := oi.Checksums
 	c := CompleteMultipartUploadResponse{
 		Location: location,
 		Bucket:   bucket,
@@ -900,7 +715,6 @@ func writeResponse(w http.ResponseWriter, statusCode int, response []byte, mType
 	}
 	// Similar check to http.checkWriteHeaderCode
 	if statusCode < 100 || statusCode > 999 {
-		bugLogIf(context.Background(), fmt.Errorf("invalid WriteHeader code %v", statusCode))
 		statusCode = http.StatusInternalServerError
 	}
 	setCommonHeaders(w)
@@ -962,17 +776,13 @@ func writeErrorResponse(ctx context.Context, w http.ResponseWriter, err APIError
 		w.Header().Set(xhttp.RetryAfter, "60")
 	}
 
-	switch err.Code {
-	case "InvalidRegion":
-		err.Description = fmt.Sprintf("Region does not match; expecting '%s'.", globalSite.Region())
-	case "AuthorizationHeaderMalformed":
-		err.Description = fmt.Sprintf("The authorization header is malformed; the region is wrong; expecting '%s'.", globalSite.Region())
+	info := requestFrom(ctx)
+	if info.Head {
+		writeErrorResponseHeadersOnly(w, err)
+		return
 	}
-
-	// Similar check to http.checkWriteHeaderCode
-	if err.HTTPStatusCode < 100 || err.HTTPStatusCode > 999 {
-		bugLogIf(ctx, fmt.Errorf("invalid WriteHeader code %v from %v", err.HTTPStatusCode, err.Code))
-		err.HTTPStatusCode = http.StatusInternalServerError
+	if info.Region != "" && (err.Code == "InvalidRegion" || err.Code == "AuthorizationHeaderMalformed") {
+		err.Description = fmt.Sprintf("Region does not match. Expected %q.", info.Region)
 	}
 
 	// Generate error response.
@@ -983,43 +793,9 @@ func writeErrorResponse(ctx context.Context, w http.ResponseWriter, err APIError
 }
 
 func writeErrorResponseHeadersOnly(w http.ResponseWriter, err APIError) {
-	w.Header().Set(xMinIOErrCodeHeader, err.Code)
-	w.Header().Set(xMinIOErrDescHeader, "\""+err.Description+"\"")
+	w.Header().Set("X-Minio-Error-Code", err.Code)
+	w.Header().Set("X-Minio-Error-Desc", "\""+err.Description+"\"")
 	writeResponse(w, err.HTTPStatusCode, nil, mimeNone)
-}
-
-func writeErrorResponseString(ctx context.Context, w http.ResponseWriter, err APIError, reqURL *url.URL) {
-	// Generate string error response.
-	writeResponse(w, err.HTTPStatusCode, []byte(err.Description), mimeNone)
-}
-
-// writeErrorResponseJSON - writes error response in JSON format;
-// useful for admin APIs.
-func writeErrorResponseJSON(ctx context.Context, w http.ResponseWriter, err APIError, reqURL *url.URL) {
-	// Generate error response.
-	errorResponse := getAPIErrorResponse(ctx, err, reqURL.Path, w.Header().Get(xhttp.AmzRequestID), w.Header().Get(xhttp.AmzRequestHostID))
-	encodedErrorResponse := encodeResponseJSON(errorResponse)
-	writeResponse(w, err.HTTPStatusCode, encodedErrorResponse, mimeJSON)
-}
-
-// writeCustomErrorResponseJSON - similar to writeErrorResponseJSON,
-// but accepts the error message directly (this allows messages to be
-// dynamically generated.)
-func writeCustomErrorResponseJSON(ctx context.Context, w http.ResponseWriter, err APIError,
-	errBody string, reqURL *url.URL,
-) {
-	reqInfo := logger.GetReqInfo(ctx)
-	errorResponse := APIErrorResponse{
-		Code:       err.Code,
-		Message:    errBody,
-		Resource:   reqURL.Path,
-		BucketName: reqInfo.BucketName,
-		Key:        reqInfo.ObjectName,
-		RequestID:  w.Header().Get(xhttp.AmzRequestID),
-		HostID:     globalDeploymentID(),
-	}
-	encodedErrorResponse := encodeResponseJSON(errorResponse)
-	writeResponse(w, err.HTTPStatusCode, encodedErrorResponse, mimeJSON)
 }
 
 type unwrapper interface {
@@ -1057,9 +833,15 @@ func (w *trackingResponseWriter) WriteHeader(statusCode int) {
 }
 
 func (w *trackingResponseWriter) Write(b []byte) (int, error) {
+	w.headerWritten = true
 	return w.ResponseWriter.Write(b)
 }
 
 func (w *trackingResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
+}
+
+// writeRequestError is the single path from validation or storage errors to S3.
+func writeRequestError(w http.ResponseWriter, r *http.Request, err error) {
+	writeErrorResponse(r.Context(), w, toAPIError(err), r.URL)
 }

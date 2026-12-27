@@ -18,7 +18,6 @@
 package cmd
 
 import (
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -49,24 +48,6 @@ func (c credentialHeader) getScope() string {
 	}, SlashSeparator)
 }
 
-func getReqAccessKeyV4(r *http.Request, region string, stype serviceType) (auth.Credentials, bool, APIErrorCode) {
-	ch, s3Err := parseCredentialHeader("Credential="+r.Form.Get(xhttp.AmzCredential), region, stype)
-	if s3Err != ErrNone {
-		// Strip off the Algorithm prefix.
-		v4Auth := strings.TrimPrefix(r.Header.Get("Authorization"), signV4Algorithm)
-		authFields := strings.Split(strings.TrimSpace(v4Auth), ",")
-		if len(authFields) != 3 {
-			return auth.Credentials{}, false, ErrMissingFields
-		}
-		ch, s3Err = parseCredentialHeader(authFields[0], region, stype)
-		if s3Err != ErrNone {
-			return auth.Credentials{}, false, s3Err
-		}
-	}
-	return checkKeyValid(r, ch.accessKey)
-}
-
-// parse credentialHeader string into its structured form.
 func parseCredentialHeader(credElement string, region string, stype serviceType) (ch credentialHeader, aec APIErrorCode) {
 	creds := strings.SplitN(strings.TrimSpace(credElement), "=", 2)
 	if len(creds) != 2 {
@@ -109,9 +90,6 @@ func parseCredentialHeader(credElement string, region string, stype serviceType)
 		return ch, ErrAuthorizationHeaderMalformed
 	}
 	if credElements[2] != string(stype) {
-		if stype == serviceSTS {
-			return ch, ErrInvalidServiceSTS
-		}
 		return ch, ErrInvalidServiceS3
 	}
 	cred.scope.service = credElements[2]
@@ -232,7 +210,7 @@ func parsePreSignV4(query url.Values, region string, stype serviceType) (psv pre
 		return psv, ErrMaximumExpires
 	}
 
-	if preSignV4Values.Date.IsZero() || preSignV4Values.Date.Equal(timeSentinel) {
+	if preSignV4Values.Date.IsZero() || preSignV4Values.Date.Equal(time.Unix(0, 0)) {
 		return psv, ErrMalformedPresignedDate
 	}
 

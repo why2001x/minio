@@ -18,10 +18,7 @@
 package cmd
 
 import (
-	"bytes"
 	"crypto/hmac"
-	"encoding/hex"
-	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -30,8 +27,6 @@ import (
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/hash/sha256"
 	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/logger"
-	"github.com/minio/pkg/v3/policy"
 )
 
 // http Header "x-amz-content-sha256" == "UNSIGNED-PAYLOAD" indicates that the
@@ -60,7 +55,7 @@ func skipContentSha256Cksum(r *http.Request) bool {
 	}
 
 	// Skip if no header was set.
-	if !ok {
+	if !ok || len(v) == 0 {
 		return true
 	}
 
@@ -69,33 +64,12 @@ func skipContentSha256Cksum(r *http.Request) bool {
 	switch v[0] {
 	case unsignedPayload, unsignedPayloadTrailer:
 		return true
-	case emptySHA256:
-		// some broken clients set empty-sha256
-		// with > 0 content-length in the body,
-		// we should skip such clients and allow
-		// blindly such insecure clients only if
-		// S3 strict compatibility is disabled.
-
-		// We return true only in situations when
-		// deployment has asked MinIO to allow for
-		// such broken clients and content-length > 0.
-		return r.ContentLength > 0 && !globalServerCtxt.StrictS3Compat
 	}
 	return false
 }
 
 // Returns SHA256 for calculating canonical-request.
 func getContentSha256Cksum(r *http.Request, stype serviceType) string {
-	if stype == serviceSTS {
-		payload, err := io.ReadAll(io.LimitReader(r.Body, stsRequestBodyLimit))
-		if err != nil {
-			logger.CriticalIf(GlobalContext, err)
-		}
-		sum256 := sha256.Sum256(payload)
-		r.Body = io.NopCloser(bytes.NewReader(payload))
-		return hex.EncodeToString(sum256[:])
-	}
-
 	var (
 		defaultSha256Cksum string
 		v                  []string
@@ -119,7 +93,7 @@ func getContentSha256Cksum(r *http.Request, stype serviceType) string {
 	}
 
 	// We found 'X-Amz-Content-Sha256' return the captured value.
-	if ok {
+	if ok && len(v) > 0 {
 		return v[0]
 	}
 
@@ -143,51 +117,16 @@ func isValidRegion(reqRegion string, confRegion string) bool {
 	return reqRegion == confRegion
 }
 
-// check if the access key is valid and recognized, additionally
-// also returns if the access key is owner/admin.
-func checkKeyValid(r *http.Request, accessKey string) (auth.Credentials, bool, APIErrorCode) {
-	cred := globalActiveCred
-	if cred.AccessKey != accessKey {
-		if !globalIAMSys.Initialized() {
-			// Check if server has initialized, then only proceed
-			// to check for IAM users otherwise its okay for clients
-			// to retry with 503 errors when server is coming up.
-			return auth.Credentials{}, false, ErrIAMNotInitialized
-		}
-
-		// Check if the access key is part of users credentials.
-		u, ok, err := globalIAMSys.CheckKey(r.Context(), accessKey)
-		if err != nil {
-			return auth.Credentials{}, false, ErrIAMNotInitialized
-		}
-		if !ok {
-			// Credentials could be valid but disabled - return a different
-			// error in such a scenario.
-			if u.Credentials.Status == auth.AccountOff {
-				return cred, false, ErrAccessKeyDisabled
-			}
-			return cred, false, ErrInvalidAccessKeyID
-		}
-		cred = u.Credentials
+// checkKeyValid accepts only the explicitly configured static key. This
+// protocol build has no IAM store and never resolves temporary credentials.
+func (a *authenticator) checkKeyValid(r *http.Request, accessKey string) (auth.Credentials, APIErrorCode) {
+	if a.cred.AccessKey == "" || accessKey != a.cred.AccessKey {
+		return auth.Credentials{}, ErrInvalidAccessKeyID
 	}
-
-	claims, s3Err := checkClaimsFromToken(r, cred)
-	if s3Err != ErrNone {
-		return cred, false, s3Err
+	if r.Header.Get(xhttp.AmzSecurityToken) != "" || r.Form.Get(xhttp.AmzSecurityToken) != "" {
+		return auth.Credentials{}, ErrInvalidToken
 	}
-	cred.Claims = claims
-
-	owner := cred.AccessKey == globalActiveCred.AccessKey || (cred.ParentUser == globalActiveCred.AccessKey && cred.AccessKey != siteReplicatorSvcAcc)
-	if owner && !globalAPIConfig.permitRootAccess() {
-		// We disable root access and its service accounts if asked for.
-		return cred, owner, ErrAccessKeyDisabled
-	}
-
-	if _, ok := claims[policy.SessionPolicyName]; ok {
-		owner = false
-	}
-
-	return cred, owner, ErrNone
+	return a.cred, ErrNone
 }
 
 // sumHMAC calculate hmac between two input byte array.
@@ -269,7 +208,7 @@ func checkMetaHeaders(signedHeadersMap http.Header, r *http.Request) APIErrorCod
 	// check values from http header
 	for k, val := range r.Header {
 		if stringsHasPrefixFold(k, "X-Amz-Meta-") {
-			if signedHeadersMap.Get(k) == val[0] {
+			if len(val) > 0 && signedHeadersMap.Get(k) == val[0] {
 				continue
 			}
 			return ErrUnsignedHeaders

@@ -18,638 +18,152 @@
 package cmd
 
 import (
-	"net"
+	"errors"
 	"net/http"
+	"slices"
+	"strings"
 
-	consoleapi "github.com/minio/console/api"
+	"github.com/minio/minio/internal/auth"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/mux"
-	"github.com/minio/pkg/v3/wildcard"
 	"github.com/rs/cors"
 )
 
-func newHTTPServerFn() *xhttp.Server {
-	globalObjLayerMutex.RLock()
-	defer globalObjLayerMutex.RUnlock()
-	return globalHTTPServer
+// Options configure an independent S3 handler. An empty key pair permits
+// unsigned protocol probes only. Supplying both keys requires signatures.
+type Options struct {
+	AccessKey      string
+	SecretKey      string
+	Region         string
+	Domains        []string
+	AllowedOrigins []string
 }
 
-func setHTTPServer(h *xhttp.Server) {
-	globalObjLayerMutex.Lock()
-	globalHTTPServer = h
-	globalObjLayerMutex.Unlock()
-}
-
-func newConsoleServerFn() *consoleapi.Server {
-	globalObjLayerMutex.RLock()
-	defer globalObjLayerMutex.RUnlock()
-	return globalConsoleSrv
-}
-
-func setConsoleSrv(srv *consoleapi.Server) {
-	globalObjLayerMutex.Lock()
-	globalConsoleSrv = srv
-	globalObjLayerMutex.Unlock()
-}
-
-func newObjectLayerFn() ObjectLayer {
-	globalObjLayerMutex.RLock()
-	defer globalObjLayerMutex.RUnlock()
-	return globalObjectAPI
-}
-
-func setObjectLayer(o ObjectLayer) {
-	globalObjLayerMutex.Lock()
-	globalObjectAPI = o
-	globalObjLayerMutex.Unlock()
-}
-
-// objectAPIHandlers implements and provides http handlers for S3 API.
 type objectAPIHandlers struct {
-	ObjectAPI func() ObjectLayer
+	authenticator
+	storage ObjectLayer
 }
 
-// getHost tries its best to return the request host.
-// According to section 14.23 of RFC 2616 the Host header
-// can include the port number if the default value of 80 is not used.
-func getHost(r *http.Request) string {
-	if r.URL.IsAbs() {
-		return r.URL.Host
+// NewHandler exposes the S3 protocol without initializing any storage.
+func NewHandler(opts Options) (http.Handler, error) {
+	return newHandler(opts, UnimplementedObjectLayer{})
+}
+
+func newHandler(opts Options, storage ObjectLayer) (http.Handler, error) {
+	if opts.AccessKey != "" || opts.SecretKey != "" {
+		if !auth.IsAccessKeyValid(opts.AccessKey) || !auth.IsSecretKeyValid(opts.SecretKey) || auth.ContainsReservedChars(opts.AccessKey) {
+			return nil, errors.New("supply a valid access key and secret key together")
+		}
 	}
-	return r.Host
+	domains := slices.Clone(opts.Domains)
+	for i, d := range domains {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" || strings.ContainsAny(d, "/:{} \t\r\n") || strings.HasPrefix(d, ".") || strings.HasSuffix(d, ".") {
+			return nil, errors.New("expected a bucket domain without a scheme or port")
+		}
+		domains[i] = d
+	}
+	api := objectAPIHandlers{
+		authenticator: authenticator{
+			cred:    auth.Credentials{AccessKey: opts.AccessKey, SecretKey: opts.SecretKey},
+			region:  opts.Region,
+			domains: domains,
+		},
+		storage: storage,
+	}
+	router := mux.NewRouter().SkipClean(true).UseEncodedPath()
+	router.Use(api.prepare)
+	for _, domain := range api.domains {
+		api.registerAPIRouter(router.Host("{bucket:.+}."+domain).Subrouter(), "")
+	}
+	api.registerAPIRouter(router, "/{bucket}")
+	router.Methods(http.MethodGet).Path("/").HandlerFunc(api.ListBucketsHandler)
+	router.Methods(http.MethodGet).Path("//").HandlerFunc(api.ListBucketsHandler)
+	router.NotFoundHandler = api.prepare(http.HandlerFunc(methodNotAllowedHandler))
+	router.MethodNotAllowedHandler = router.NotFoundHandler
+	if len(opts.AllowedOrigins) != 0 {
+		return corsHandler(router, opts.AllowedOrigins), nil
+	}
+	return router, nil
+}
+
+func methodNotAllowedHandler(w http.ResponseWriter, r *http.Request) {
+	writeRequestError(w, r, ErrMethodNotAllowed)
 }
 
 func notImplementedHandler(w http.ResponseWriter, r *http.Request) {
-	writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
+	writeRequestError(w, r, ErrNotImplemented)
 }
 
-type rejectedAPI struct {
-	api     string
-	methods []string
-	queries []string
-	path    string
-}
-
-var rejectedObjAPIs = []rejectedAPI{
-	{
-		api:     "torrent",
-		methods: []string{http.MethodPut, http.MethodDelete, http.MethodGet},
-		queries: []string{"torrent", ""},
-		path:    "/{object:.+}",
-	},
-	{
-		api:     "acl",
-		methods: []string{http.MethodDelete},
-		queries: []string{"acl", ""},
-		path:    "/{object:.+}",
-	},
-}
-
-var rejectedBucketAPIs = []rejectedAPI{
-	{
-		api:     "inventory",
-		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
-		queries: []string{"inventory", ""},
-	},
-	{
-		api:     "cors",
-		methods: []string{http.MethodPut, http.MethodDelete},
-		queries: []string{"cors", ""},
-	},
-	{
-		api:     "metrics",
-		methods: []string{http.MethodGet, http.MethodPut, http.MethodDelete},
-		queries: []string{"metrics", ""},
-	},
-	{
-		api:     "website",
-		methods: []string{http.MethodPut},
-		queries: []string{"website", ""},
-	},
-	{
-		api:     "logging",
-		methods: []string{http.MethodPut, http.MethodDelete},
-		queries: []string{"logging", ""},
-	},
-	{
-		api:     "accelerate",
-		methods: []string{http.MethodPut, http.MethodDelete},
-		queries: []string{"accelerate", ""},
-	},
-	{
-		api:     "requestPayment",
-		methods: []string{http.MethodPut, http.MethodDelete},
-		queries: []string{"requestPayment", ""},
-	},
-	{
-		api:     "acl",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodHead},
-		queries: []string{"acl", ""},
-	},
-	{
-		api:     "publicAccessBlock",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"publicAccessBlock", ""},
-	},
-	{
-		api:     "ownershipControls",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"ownershipControls", ""},
-	},
-	{
-		api:     "intelligent-tiering",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"intelligent-tiering", ""},
-	},
-	{
-		api:     "analytics",
-		methods: []string{http.MethodDelete, http.MethodPut, http.MethodGet},
-		queries: []string{"analytics", ""},
-	},
-}
-
-// Set of s3 handler options as bit flags.
-type s3HFlag uint8
-
-const (
-	// when provided, disables Gzip compression.
-	noGZS3HFlag = 1 << iota
-
-	// when provided, enables only tracing of headers. Otherwise, both headers
-	// and body are traced.
-	traceHdrsS3HFlag
-
-	// when provided, disables throttling via the `maxClients` middleware.
-	noThrottleS3HFlag
-)
-
-func (h s3HFlag) has(flag s3HFlag) bool {
-	// Use bitwise-AND and check if the result is non-zero.
-	return h&flag != 0
-}
-
-// s3APIMiddleware - performs some common handler functionality for S3 API
-// handlers.
-//
-// It is set per-"handler function registration" in the router to allow for
-// behavior modification via flags.
-//
-// This middleware always calls `collectAPIStats` to collect API stats.
-//
-// The passed in handler function must be a method of `objectAPIHandlers` for
-// the name displayed in logs and trace to be accurate. The name is extracted
-// via reflection.
-//
-// When **no** flags are passed, the behavior is to trace both headers and body,
-// gzip the response and throttle the handler via `maxClients`. Each of these
-// can be disabled via the corresponding `s3HFlag`.
-//
-// CAUTION: for requests involving large req/resp bodies ensure to pass the
-// `traceHdrsS3HFlag`, otherwise both headers and body will be traced, causing
-// high memory usage!
-func s3APIMiddleware(f http.HandlerFunc, flags ...s3HFlag) http.HandlerFunc {
-	// Collect all flags with bitwise-OR and assign operator
-	var handlerFlags s3HFlag
-	for _, flag := range flags {
-		handlerFlags |= flag
+// registerAPIRouter registers both path-style and virtual-hosted requests.
+// More specific subresources must match before the base object/bucket verb.
+func (api objectAPIHandlers) registerAPIRouter(router *mux.Router, prefix string) {
+	object := func(method string) *mux.Route { return router.Methods(method).Path(prefix + "/{object:.+}") }
+	bucketPath := "/"
+	if prefix != "" {
+		bucketPath = prefix + "{slash:/?}"
 	}
+	bucket := func(method string) *mux.Route { return router.Methods(method).Path(bucketPath) }
 
-	// Get name of the handler using reflection.
-	handlerName := getHandlerName(f, "objectAPIHandlers")
+	object(http.MethodHead).HandlerFunc(api.HeadObjectHandler)
+	object(http.MethodGet).Queries("attributes", "").HandlerFunc(api.GetObjectAttributesHandler)
+	object(http.MethodPost).Queries("select", "", "select-type", "2").HandlerFunc(api.SelectObjectContentHandler)
+	object(http.MethodPost).Queries("restore", "").HandlerFunc(api.PostRestoreObjectHandler)
 
-	var handler http.HandlerFunc = func(w http.ResponseWriter, r *http.Request) {
-		w = &trackingResponseWriter{ResponseWriter: w}
-
-		// Wrap the actual handler with the appropriate tracing middleware.
-		var tracedHandler http.HandlerFunc
-		if handlerFlags.has(traceHdrsS3HFlag) {
-			tracedHandler = httpTraceHdrs(f)
-		} else {
-			tracedHandler = httpTraceAll(f)
-		}
-
-		// Skip wrapping with the gzip middleware if specified.
-		gzippedHandler := tracedHandler
-		if !handlerFlags.has(noGZS3HFlag) {
-			gzippedHandler = gzipHandler(gzippedHandler)
-		}
-
-		// Skip wrapping with throttling middleware if specified.
-		throttledHandler := gzippedHandler
-		if !handlerFlags.has(noThrottleS3HFlag) {
-			throttledHandler = maxClients(throttledHandler)
-		}
-
-		// Collect API stats using the API name got from reflection in
-		// `getHandlerName`.
-		statsCollectedHandler := collectAPIStats(handlerName, throttledHandler)
-
-		// Call the final handler.
-		statsCollectedHandler(w, r)
+	// Multipart uploads. Even malformed copy sources must reach copy validation.
+	copySource := func(r *http.Request, _ *mux.RouteMatch) bool {
+		_, present := r.Header[xhttp.AmzCopySource]
+		return present
 	}
+	object(http.MethodPut).Queries("uploadId", "").MatcherFunc(copySource).HandlerFunc(api.CopyObjectPartHandler)
+	object(http.MethodPut).Queries("uploadId", "").HandlerFunc(api.PutObjectPartHandler)
+	object(http.MethodGet).Queries("uploadId", "").HandlerFunc(api.ListObjectPartsHandler)
+	object(http.MethodPost).Queries("uploadId", "").HandlerFunc(api.CompleteMultipartUploadHandler)
+	object(http.MethodPost).Queries("uploads", "").HandlerFunc(api.NewMultipartUploadHandler)
+	object(http.MethodDelete).Queries("uploadId", "").HandlerFunc(api.AbortMultipartUploadHandler)
 
-	return handler
-}
-
-// registerAPIRouter - registers S3 compatible APIs.
-func registerAPIRouter(router *mux.Router) {
-	// Initialize API.
-	api := objectAPIHandlers{
-		ObjectAPI: newObjectLayerFn,
-	}
-
-	// API Router
-	apiRouter := router.PathPrefix(SlashSeparator).Subrouter()
-
-	var routers []*mux.Router
-	for _, domainName := range globalDomainNames {
-		if IsKubernetes() {
-			routers = append(routers, apiRouter.MatcherFunc(func(r *http.Request, match *mux.RouteMatch) bool {
-				host, _, err := net.SplitHostPort(getHost(r))
-				if err != nil {
-					host = r.Host
-				}
-				// Make sure to skip matching minio.<domain>` this is
-				// specifically meant for operator/k8s deployment
-				// The reason we need to skip this is for a special
-				// usecase where we need to make sure that
-				// minio.<namespace>.svc.<cluster_domain> is ignored
-				// by the bucketDNS style to ensure that path style
-				// is available and honored at this domain.
-				//
-				// All other `<bucket>.<namespace>.svc.<cluster_domain>`
-				// makes sure that buckets are routed through this matcher
-				// to match for `<bucket>`
-				return host != minioReservedBucket+"."+domainName
-			}).Host("{bucket:.+}."+domainName).Subrouter())
-		} else {
-			routers = append(routers, apiRouter.Host("{bucket:.+}."+domainName).Subrouter())
+	for _, name := range []string{"acl", "tagging", "retention", "legal-hold"} {
+		object(http.MethodGet).Queries(name, "").HandlerFunc(api.configHandler(name))
+		object(http.MethodPut).Queries(name, "").HandlerFunc(api.configHandler(name))
+		if name != "tagging" {
+			object(http.MethodDelete).Queries(name, "").HandlerFunc(notImplementedHandler)
 		}
 	}
-	routers = append(routers, apiRouter.PathPrefix("/{bucket}").Subrouter())
-
-	for _, router := range routers {
-		// Register all rejected object APIs
-		for _, r := range rejectedObjAPIs {
-			t := router.Methods(r.methods...).
-				HandlerFunc(collectAPIStats(r.api, httpTraceAll(notImplementedHandler))).
-				Queries(r.queries...)
-			t.Path(r.path)
-		}
-
-		// Object operations
-		// HeadObject
-		router.Methods(http.MethodHead).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.HeadObjectHandler))
-
-		// GetObjectAttributes
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectAttributesHandler, traceHdrsS3HFlag)).
-			Queries("attributes", "")
-
-		// CopyObjectPart
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HeadersRegexp(xhttp.AmzCopySource, ".*?(\\/|%2F).*?").
-			HandlerFunc(s3APIMiddleware(api.CopyObjectPartHandler)).
-			Queries("partNumber", "{partNumber:.*}", "uploadId", "{uploadId:.*}")
-		// PutObjectPart
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectPartHandler, traceHdrsS3HFlag)).
-			Queries("partNumber", "{partNumber:.*}", "uploadId", "{uploadId:.*}")
-		// ListObjectParts
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.ListObjectPartsHandler)).
-			Queries("uploadId", "{uploadId:.*}")
-		// CompleteMultipartUpload
-		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.CompleteMultipartUploadHandler)).
-			Queries("uploadId", "{uploadId:.*}")
-		// NewMultipartUpload
-		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.NewMultipartUploadHandler)).
-			Queries("uploads", "")
-		// AbortMultipartUpload
-		router.Methods(http.MethodDelete).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.AbortMultipartUploadHandler)).
-			Queries("uploadId", "{uploadId:.*}")
-		// GetObjectACL - this is a dummy call.
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectACLHandler, traceHdrsS3HFlag)).
-			Queries("acl", "")
-		// PutObjectACL - this is a dummy call.
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectACLHandler, traceHdrsS3HFlag)).
-			Queries("acl", "")
-		// GetObjectTagging
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectTaggingHandler, traceHdrsS3HFlag)).
-			Queries("tagging", "")
-		// PutObjectTagging
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectTaggingHandler, traceHdrsS3HFlag)).
-			Queries("tagging", "")
-		// DeleteObjectTagging
-		router.Methods(http.MethodDelete).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.DeleteObjectTaggingHandler, traceHdrsS3HFlag)).
-			Queries("tagging", "")
-		// SelectObjectContent
-		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.SelectObjectContentHandler, traceHdrsS3HFlag)).
-			Queries("select", "").Queries("select-type", "2")
-		// GetObjectRetention
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectRetentionHandler)).
-			Queries("retention", "")
-		// GetObjectLegalHold
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectLegalHoldHandler)).
-			Queries("legal-hold", "")
-		// GetObject with lambda ARNs
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectLambdaHandler, traceHdrsS3HFlag)).
-			Queries("lambdaArn", "{lambdaArn:.*}")
-		// GetObject
-		router.Methods(http.MethodGet).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.GetObjectHandler, traceHdrsS3HFlag))
-		// CopyObject
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HeadersRegexp(xhttp.AmzCopySource, ".*?(\\/|%2F).*?").
-			HandlerFunc(s3APIMiddleware(api.CopyObjectHandler))
-		// PutObjectRetention
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectRetentionHandler)).
-			Queries("retention", "")
-		// PutObjectLegalHold
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectLegalHoldHandler)).
-			Queries("legal-hold", "")
-
-		// PutObject with auto-extract support for zip
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HeadersRegexp(xhttp.AmzSnowballExtract, "true").
-			HandlerFunc(s3APIMiddleware(api.PutObjectExtractHandler, traceHdrsS3HFlag))
-
-		// AppendObject to be rejected
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HeadersRegexp(xhttp.AmzWriteOffsetBytes, "").
-			HandlerFunc(s3APIMiddleware(errorResponseHandler))
-
-		// PutObject
-		router.Methods(http.MethodPut).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PutObjectHandler, traceHdrsS3HFlag))
-
-		// DeleteObject
-		router.Methods(http.MethodDelete).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.DeleteObjectHandler))
-
-		// PostRestoreObject
-		router.Methods(http.MethodPost).Path("/{object:.+}").
-			HandlerFunc(s3APIMiddleware(api.PostRestoreObjectHandler)).
-			Queries("restore", "")
-
-		// Bucket operations
-
-		// GetBucketLocation
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketLocationHandler)).
-			Queries("location", "")
-		// GetBucketPolicy
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketPolicyHandler)).
-			Queries("policy", "")
-		// GetBucketLifecycle
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketLifecycleHandler)).
-			Queries("lifecycle", "")
-		// GetBucketEncryption
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketEncryptionHandler)).
-			Queries("encryption", "")
-		// GetBucketObjectLockConfig
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketObjectLockConfigHandler)).
-			Queries("object-lock", "")
-		// GetBucketReplicationConfig
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketReplicationConfigHandler)).
-			Queries("replication", "")
-		// GetBucketVersioning
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketVersioningHandler)).
-			Queries("versioning", "")
-		// GetBucketNotification
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketNotificationHandler)).
-			Queries("notification", "")
-		// ListenNotification
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListenNotificationHandler, noThrottleS3HFlag, traceHdrsS3HFlag)).
-			Queries("events", "{events:.*}")
-		// ResetBucketReplicationStatus - MinIO extension API
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ResetBucketReplicationStatusHandler)).
-			Queries("replication-reset-status", "")
-
-		// Dummy Bucket Calls
-		// GetBucketACL -- this is a dummy call.
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketACLHandler)).
-			Queries("acl", "")
-		// PutBucketACL -- this is a dummy call.
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketACLHandler)).
-			Queries("acl", "")
-		// GetBucketCors - this is a dummy call.
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketCorsHandler)).
-			Queries("cors", "")
-		// PutBucketCors - this is a dummy call.
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketCorsHandler)).
-			Queries("cors", "")
-		// DeleteBucketCors - this is a dummy call.
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketCorsHandler)).
-			Queries("cors", "")
-		// GetBucketWebsiteHandler - this is a dummy call.
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketWebsiteHandler)).
-			Queries("website", "")
-		// GetBucketAccelerateHandler - this is a dummy call.
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketAccelerateHandler)).
-			Queries("accelerate", "")
-		// GetBucketRequestPaymentHandler - this is a dummy call.
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketRequestPaymentHandler)).
-			Queries("requestPayment", "")
-		// GetBucketLoggingHandler - this is a dummy call.
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketLoggingHandler)).
-			Queries("logging", "")
-
-		// GetBucketTaggingHandler
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketTaggingHandler)).
-			Queries("tagging", "")
-		// DeleteBucketWebsiteHandler
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketWebsiteHandler)).
-			Queries("website", "")
-		// DeleteBucketTaggingHandler
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketTaggingHandler)).
-			Queries("tagging", "")
-
-		// ListMultipartUploads
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListMultipartUploadsHandler)).
-			Queries("uploads", "")
-		// ListObjectsV2M
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV2MHandler)).
-			Queries("list-type", "2", "metadata", "true")
-		// ListObjectsV2
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV2Handler)).
-			Queries("list-type", "2")
-		// ListObjectVersions
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsMHandler)).
-			Queries("versions", "", "metadata", "true")
-		// ListObjectVersions
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsHandler)).
-			Queries("versions", "")
-		// GetBucketPolicyStatus
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketPolicyStatusHandler)).
-			Queries("policyStatus", "")
-		// PutBucketLifecycle
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketLifecycleHandler)).
-			Queries("lifecycle", "")
-		// PutBucketReplicationConfig
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketReplicationConfigHandler)).
-			Queries("replication", "")
-		// PutBucketEncryption
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketEncryptionHandler)).
-			Queries("encryption", "")
-
-		// PutBucketPolicy
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketPolicyHandler)).
-			Queries("policy", "")
-
-		// PutBucketObjectLockConfig
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketObjectLockConfigHandler)).
-			Queries("object-lock", "")
-		// PutBucketTaggingHandler
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketTaggingHandler)).
-			Queries("tagging", "")
-		// PutBucketVersioning
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketVersioningHandler)).
-			Queries("versioning", "")
-		// PutBucketNotification
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketNotificationHandler)).
-			Queries("notification", "")
-		// ResetBucketReplicationStart - MinIO extension API
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.ResetBucketReplicationStartHandler)).
-			Queries("replication-reset", "")
-
-		// PutBucket
-		router.Methods(http.MethodPut).
-			HandlerFunc(s3APIMiddleware(api.PutBucketHandler))
-		// HeadBucket
-		router.Methods(http.MethodHead).
-			HandlerFunc(s3APIMiddleware(api.HeadBucketHandler))
-		// PostPolicy
-		router.Methods(http.MethodPost).
-			MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
-				return isRequestPostPolicySignatureV4(r)
-			}).
-			HandlerFunc(s3APIMiddleware(api.PostPolicyBucketHandler, traceHdrsS3HFlag))
-		// DeleteMultipleObjects
-		router.Methods(http.MethodPost).
-			HandlerFunc(s3APIMiddleware(api.DeleteMultipleObjectsHandler)).
-			Queries("delete", "")
-		// DeleteBucketPolicy
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketPolicyHandler)).
-			Queries("policy", "")
-		// DeleteBucketReplication
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketReplicationConfigHandler)).
-			Queries("replication", "")
-		// DeleteBucketLifecycle
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketLifecycleHandler)).
-			Queries("lifecycle", "")
-		// DeleteBucketEncryption
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketEncryptionHandler)).
-			Queries("encryption", "")
-		// DeleteBucket
-		router.Methods(http.MethodDelete).
-			HandlerFunc(s3APIMiddleware(api.DeleteBucketHandler))
-
-		// MinIO extension API for replication.
-		//
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketReplicationMetricsV2Handler)).
-			Queries("replication-metrics", "2")
-		// deprecated handler
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.GetBucketReplicationMetricsHandler)).
-			Queries("replication-metrics", "")
-
-		// ValidateBucketReplicationCreds
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ValidateBucketReplicationCredsHandler)).
-			Queries("replication-check", "")
-
-		// Register rejected bucket APIs
-		for _, r := range rejectedBucketAPIs {
-			router.Methods(r.methods...).
-				HandlerFunc(collectAPIStats(r.api, httpTraceAll(notImplementedHandler))).
-				Queries(r.queries...)
-		}
-
-		// S3 ListObjectsV1 (Legacy)
-		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV1Handler))
+	object(http.MethodDelete).Queries("tagging", "").HandlerFunc(api.configHandler("tagging"))
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		object(method).Queries("torrent", "").HandlerFunc(notImplementedHandler)
 	}
+	object(http.MethodGet).HandlerFunc(api.GetObjectHandler)
+	object(http.MethodPut).MatcherFunc(copySource).HandlerFunc(api.CopyObjectHandler)
+	object(http.MethodPut).HandlerFunc(api.PutObjectHandler)
+	object(http.MethodDelete).HandlerFunc(api.DeleteObjectHandler)
 
-	// Root operation
+	bucket(http.MethodGet).Queries("location", "").HandlerFunc(api.GetBucketLocationHandler)
+	bucket(http.MethodGet).Queries("uploads", "").HandlerFunc(api.ListMultipartUploadsHandler)
+	bucket(http.MethodGet).Queries("list-type", "2").HandlerFunc(api.ListObjectsV2Handler)
+	bucket(http.MethodGet).Queries("versions", "").HandlerFunc(api.ListObjectVersionsHandler)
+	bucket(http.MethodGet).Queries("policyStatus", "").HandlerFunc(api.GetBucketPolicyStatusHandler)
+	bucket(http.MethodPost).Queries("delete", "").HandlerFunc(api.DeleteMultipleObjectsHandler)
+	bucket(http.MethodPost).MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
+		return isRequestPostPolicySignatureV4(r)
+	}).HandlerFunc(api.PostPolicyBucketHandler)
 
-	// ListenNotification
-	apiRouter.Methods(http.MethodGet).Path(SlashSeparator).
-		HandlerFunc(s3APIMiddleware(api.ListenNotificationHandler, noThrottleS3HFlag, traceHdrsS3HFlag)).
-		Queries("events", "{events:.*}")
-
-	// ListBuckets
-	apiRouter.Methods(http.MethodGet).Path(SlashSeparator).
-		HandlerFunc(s3APIMiddleware(api.ListBucketsHandler))
-
-	// S3 browser with signature v4 adds '//' for ListBuckets request, so rather
-	// than failing with UnknownAPIRequest we simply handle it for now.
-	apiRouter.Methods(http.MethodGet).Path(SlashSeparator + SlashSeparator).
-		HandlerFunc(s3APIMiddleware(api.ListBucketsHandler))
-
-	// If none of the routes match add default error handler routes
-	apiRouter.NotFoundHandler = collectAPIStats("notfound", httpTraceAll(errorResponseHandler))
-	apiRouter.MethodNotAllowedHandler = collectAPIStats("methodnotallowed", httpTraceAll(methodNotAllowedHandler("S3")))
+	for _, name := range []string{"acl", "tagging", "versioning", "object-lock", "policy", "lifecycle", "encryption", "replication", "notification", "cors", "website", "logging", "accelerate", "requestPayment"} {
+		for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+			bucket(method).Queries(name, "").HandlerFunc(api.configHandler(name))
+		}
+	}
+	for _, name := range []string{"inventory", "metrics", "publicAccessBlock", "ownershipControls", "intelligent-tiering", "analytics"} {
+		router.Path(bucketPath).Queries(name, "").HandlerFunc(notImplementedHandler)
+	}
+	bucket(http.MethodHead).HandlerFunc(api.HeadBucketHandler)
+	bucket(http.MethodPut).HandlerFunc(api.PutBucketHandler)
+	bucket(http.MethodDelete).HandlerFunc(api.DeleteBucketHandler)
+	bucket(http.MethodGet).HandlerFunc(api.ListObjectsV1Handler)
 }
 
 // corsHandler handler for CORS (Cross Origin Resource Sharing)
-func corsHandler(handler http.Handler) http.Handler {
+func corsHandler(handler http.Handler, origins []string) http.Handler {
 	commonS3Headers := []string{
 		xhttp.Date,
 		xhttp.ETag,
@@ -672,14 +186,7 @@ func corsHandler(handler http.Handler) http.Handler {
 		"*",
 	}
 	opts := cors.Options{
-		AllowOriginFunc: func(origin string) bool {
-			for _, allowedOrigin := range globalAPIConfig.getCorsAllowOrigins() {
-				if wildcard.MatchSimple(allowedOrigin, origin) {
-					return true
-				}
-			}
-			return false
-		},
+		AllowedOrigins: origins,
 		AllowedMethods: []string{
 			http.MethodGet,
 			http.MethodPut,

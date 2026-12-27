@@ -82,3 +82,16 @@ func (ssecCopy) ParseHTTP(h http.Header) (key [32]byte, err error) {
 	copy(key[:], clientKey)
 	return key, nil
 }
+
+// ARNPrefix is the AWS KMS key ARN prefix.
+const ARNPrefix = "arn:aws:kms:"
+
+// RemoveSensitiveEntries removes confidential encryption
+// information - e.g. the SSE-C key - from the metadata map.
+// It has the same semantics as RemoveSensitiveHeaders.
+func RemoveSensitiveEntries(metadata map[string]string) { // The functions is tested in TestRemoveSensitiveHeaders for compatibility reasons
+	delete(metadata, xhttp.AmzServerSideEncryptionCustomerKey)
+	delete(metadata, xhttp.AmzServerSideEncryptionCopyCustomerKey)
+	delete(metadata, xhttp.AmzMetaUnencryptedContentLength)
+	delete(metadata, xhttp.AmzMetaUnencryptedContentMD5)
+}

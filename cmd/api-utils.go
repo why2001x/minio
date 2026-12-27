@@ -18,10 +18,6 @@
 package cmd
 
 import (
-	"fmt"
-	"net/http"
-	"reflect"
-	"runtime"
 	"strings"
 )
 
@@ -105,15 +101,15 @@ func s3EncodeName(name, encodingType string) string {
 	return name
 }
 
-// getHandlerName returns the name of the handler function. It takes the type
-// name as a string to clean up the name retrieved via reflection. This function
-// only works correctly when the type is present in the cmd package.
-func getHandlerName(f http.HandlerFunc, cmdType string) string {
-	name := runtime.FuncForPC(reflect.ValueOf(f).Pointer()).Name()
+func stringsHasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
 
-	packageName := fmt.Sprintf("github.com/minio/minio/cmd.%s.", cmdType)
-	name = strings.TrimPrefix(name, packageName)
-	name = strings.TrimSuffix(name, "Handler-fm")
-	name = strings.TrimSuffix(name, "-fm")
-	return name
+func equals(key string, keys ...string) bool {
+	for _, k := range keys {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }

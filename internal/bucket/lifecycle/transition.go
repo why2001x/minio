@@ -158,21 +158,3 @@ func (t Transition) IsDateNull() bool {
 func (t Transition) IsNull() bool {
 	return t.StorageClass == ""
 }
-
-// NextDue returns upcoming transition date for obj and true if applicable,
-// returns false otherwise.
-func (t Transition) NextDue(obj ObjectOpts) (time.Time, bool) {
-	if !obj.IsLatest || t.IsNull() {
-		return time.Time{}, false
-	}
-
-	if !t.IsDateNull() {
-		return t.Date.Time, true
-	}
-
-	// Days == 0 indicates immediate tiering, i.e object is eligible for tiering since its creation.
-	if t.Days == 0 {
-		return obj.ModTime, true
-	}
-	return ExpectedExpiryTime(obj.ModTime, int(t.Days)), true
-}

@@ -19,7 +19,6 @@ package lifecycle
 
 import (
 	"encoding/xml"
-	"time"
 )
 
 var errInvalidDaysDelMarkerExpiration = Errorf("Days must be a positive integer with DelMarkerExpiration")
@@ -61,14 +60,4 @@ func (de DelMarkerExpiration) MarshalXML(enc *xml.Encoder, start xml.StartElemen
 
 	type delMarkerExpiration DelMarkerExpiration
 	return enc.EncodeElement(delMarkerExpiration(de), start)
-}
-
-// NextDue returns upcoming DelMarkerExpiration date for obj if
-// applicable, returns false otherwise.
-func (de DelMarkerExpiration) NextDue(obj ObjectOpts) (time.Time, bool) {
-	if !obj.IsLatest || !obj.DeleteMarker {
-		return time.Time{}, false
-	}
-
-	return ExpectedExpiryTime(obj.ModTime, de.Days), true
 }
